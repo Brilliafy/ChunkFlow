@@ -23,8 +23,24 @@ public final class FastZlibPool {
     public static final AtomicLong TOTAL_COMPRESSED_CHUNKS = new AtomicLong(0);
     public static final AtomicLong ZLIB_REUSES = new AtomicLong(0);
 
+    private static final class PooledDeflater {
+        final Deflater deflater;
+        int level;
+
+        PooledDeflater(int level) {
+            this.level = level;
+            this.deflater = new Deflater(level);
+        }
+    }
+
     private static final ThreadLocal<Inflater> INFLATER_POOL = ThreadLocal.withInitial(Inflater::new);
-    private static final ThreadLocal<Deflater> DEFLATER_POOL = ThreadLocal.withInitial(Deflater::new);
+    private static final ThreadLocal<PooledDeflater> DEFLATER_POOL =
+            ThreadLocal.withInitial(() -> new PooledDeflater(configuredCompressionLevel()));
+
+    private static int configuredCompressionLevel() {
+        int lvl = ModConfig.REGION.compressionLevel;
+        return lvl < 0 ? 0 : (lvl > 9 ? 9 : lvl);
+    }
 
     private static final ThreadLocal<byte[]> TEMP_BUFFER = ThreadLocal.withInitial(() -> new byte[65536]);
     private static final ThreadLocal<ReusableByteArrayOutputStream> REUSABLE_BAOS =
@@ -133,12 +149,19 @@ public final class FastZlibPool {
     public static byte[] compressChunk(byte[] uncompressedData, int offset, int length) {
         TOTAL_COMPRESSED_CHUNKS.incrementAndGet();
 
-        Deflater deflater = DEFLATER_POOL.get();
+        int targetLevel = configuredCompressionLevel();
+        PooledDeflater holder = DEFLATER_POOL.get();
+        Deflater deflater = holder.deflater;
         deflater.reset();
+        if (holder.level != targetLevel) {
+            deflater.setLevel(targetLevel);
+            holder.level = targetLevel;
+        }
         deflater.setInput(uncompressedData, offset, length);
         deflater.finish();
 
-        ByteArrayOutputStream baos = new ByteArrayOutputStream(length);
+        ReusableByteArrayOutputStream baos = REUSABLE_BAOS.get();
+        baos.reset();
         byte[] buffer = TEMP_BUFFER.get();
 
         try {
@@ -151,12 +174,15 @@ public final class FastZlibPool {
                 deflater.end();
             } catch (Throwable ignored) {
             }
-            DEFLATER_POOL.set(new Deflater());
+            DEFLATER_POOL.set(new PooledDeflater(targetLevel));
             throw t;
         }
 
         ZLIB_REUSES.incrementAndGet();
-        return baos.toByteArray();
+        int count = baos.getCount();
+        byte[] exact = new byte[count];
+        System.arraycopy(baos.getRawBuffer(), 0, exact, 0, count);
+        return exact;
     }
 
     public static void clearStats() {

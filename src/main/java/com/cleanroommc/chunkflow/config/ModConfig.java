@@ -48,6 +48,15 @@ public class ModConfig {
         @Config.Comment("Dynamically scale worker thread count between Min Threads and Max Threads based on player count. When false, effective target threads are always maintained.")
         @Config.Name("Scale With Players")
         public boolean scaleWithPlayers = false;
+
+        @Config.Comment("Offload chunk save NBT serialization/compression for detached chunks to ChunkFlow's I/O pool (never touches main-thread ChunkDataEvent.Save listeners).")
+        @Config.Name("Async Save NBT")
+        public boolean asyncSaveNbt = true;
+
+        @Config.Comment("Number of ChunkFlow-SaveNBT compression/write threads (0 = auto: min(16, cores/2)).")
+        @Config.RangeInt(min = 0, max = 64)
+        @Config.Name("Save NBT Threads")
+        public int saveNbtThreads = 0;
     }
 
     public static class RegionIO {
@@ -67,6 +76,11 @@ public class ModConfig {
         @Config.RangeInt(min = 64, max = 4096)
         @Config.Name("Max Cache Size")
         public int maxCacheSize = 512;
+
+        @Config.Comment("Zlib compression level for chunk saves (0=none, 1=BEST_SPEED, 6=default, 9=BEST_COMPRESSION).")
+        @Config.RangeInt(min = 0, max = 9)
+        @Config.Name("Compression Level")
+        public int compressionLevel = 1;
     }
 
     public static class Directional {

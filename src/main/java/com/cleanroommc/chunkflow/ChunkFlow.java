@@ -74,6 +74,7 @@ public class ChunkFlow {
     public void serverStopping(FMLServerStoppingEvent event) {
         LOGGER.info("[ChunkFlow] Server stopping: draining chunk I/O pool.");
         ChunkIOExecutorHelper.drainAll();
+        ChunkIOExecutorHelper.shutdownSaveExecutor();
     }
 
     @SubscribeEvent

@@ -35,44 +35,10 @@ public abstract class RegionFileCacheMixin {
     private static void chunkflow$createOrLoadRegionFile(File worldDir, int chunkX, int chunkZ, CallbackInfoReturnable<RegionFile> cir) {
         File regionDir = new File(worldDir, "region");
         File file = new File(regionDir, "r." + (chunkX >> 5) + "." + (chunkZ >> 5) + ".mca");
-        RegionFile existing = REGIONS_BY_FILE.get(file);
-        if (existing != null && !chunkflow$isClosed(existing)) {
-            chunkflow$touch(existing);
-            cir.setReturnValue(existing);
-            return;
-        }
-
         if (!regionDir.exists()) {
             regionDir.mkdirs();
         }
-
-        RegionFileCacheHelper.trimCacheIfNeeded(REGIONS_BY_FILE);
-
-        RegionFile created = new RegionFile(file);
-        chunkflow$touch(created);
-        while (true) {
-            RegionFile current = REGIONS_BY_FILE.get(file);
-            if (current != null && !chunkflow$isClosed(current)) {
-                closeQuietly(created);
-                chunkflow$touch(current);
-                cir.setReturnValue(current);
-                return;
-            }
-            boolean replaced;
-            if (current == null) {
-                replaced = REGIONS_BY_FILE.putIfAbsent(file, created) == null;
-            } else {
-                replaced = REGIONS_BY_FILE.replace(file, current, created);
-                if (replaced) {
-                    closeQuietly(current);
-                }
-            }
-            if (replaced) {
-                chunkflow$touch(created);
-                cir.setReturnValue(created);
-                return;
-            }
-        }
+        cir.setReturnValue(RegionFileCacheHelper.openOrGet(REGIONS_BY_FILE, file, false));
     }
 
     @Inject(method = "getRegionFileIfExists", at = @At("HEAD"), cancellable = true)
@@ -81,7 +47,7 @@ public abstract class RegionFileCacheMixin {
         File file = new File(regionDir, "r." + (chunkX >> 5) + "." + (chunkZ >> 5) + ".mca");
         RegionFile existing = REGIONS_BY_FILE.get(file);
         if (existing != null && !chunkflow$isClosed(existing)) {
-            chunkflow$touch(existing);
+            RegionFileCacheHelper.touch(existing);
             cir.setReturnValue(existing);
             return;
         }
@@ -89,44 +55,11 @@ public abstract class RegionFileCacheMixin {
             cir.setReturnValue(null);
             return;
         }
-
-        RegionFileCacheHelper.trimCacheIfNeeded(REGIONS_BY_FILE);
-
-        RegionFile created = new RegionFile(file);
-        chunkflow$touch(created);
-        while (true) {
-            RegionFile current = REGIONS_BY_FILE.get(file);
-            if (current != null && !chunkflow$isClosed(current)) {
-                closeQuietly(created);
-                chunkflow$touch(current);
-                cir.setReturnValue(current);
-                return;
-            }
-            boolean replaced;
-            if (current == null) {
-                replaced = REGIONS_BY_FILE.putIfAbsent(file, created) == null;
-            } else {
-                replaced = REGIONS_BY_FILE.replace(file, current, created);
-                if (replaced) {
-                    closeQuietly(current);
-                }
-            }
-            if (replaced) {
-                chunkflow$touch(created);
-                cir.setReturnValue(created);
-                return;
-            }
-        }
+        cir.setReturnValue(RegionFileCacheHelper.openOrGet(REGIONS_BY_FILE, file, true));
     }
 
     private static boolean chunkflow$isClosed(RegionFile file) {
         return file instanceof IRegionFile && ((IRegionFile) file).chunkflow$isClosed();
-    }
-
-    private static void chunkflow$touch(RegionFile file) {
-        if (file instanceof IRegionFile) {
-            ((IRegionFile) file).chunkflow$touch();
-        }
     }
 
     private static void closeQuietly(RegionFile file) {

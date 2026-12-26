@@ -1,9 +1,11 @@
 package com.cleanroommc.chunkflow.mixin;
 
+import com.cleanroommc.chunkflow.ChunkFlow;
 import com.cleanroommc.chunkflow.config.ModConfig;
 import com.cleanroommc.chunkflow.io.FastZlibPool;
 import com.cleanroommc.chunkflow.io.IRegionFile;
 import com.cleanroommc.chunkflow.io.RegionChunkReader;
+import com.cleanroommc.chunkflow.io.RegionFileCacheHelper;
 import com.cleanroommc.chunkflow.io.RegionFileLease;
 import net.minecraft.server.MinecraftServer;
 import net.minecraft.world.chunk.storage.RegionFile;
@@ -18,26 +20,29 @@ import org.spongepowered.asm.mixin.injection.Inject;
 import org.spongepowered.asm.mixin.injection.callback.CallbackInfo;
 
 import javax.annotation.Nullable;
+import java.io.BufferedInputStream;
+import java.io.ByteArrayInputStream;
 import java.io.DataInputStream;
 import java.io.File;
 import java.io.IOException;
 import java.io.RandomAccessFile;
 import java.nio.channels.FileChannel;
+import java.util.BitSet;
 import java.util.List;
+import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.locks.StampedLock;
+import java.util.zip.GZIPInputStream;
+import java.util.zip.InflaterInputStream;
 
 /**
  * Lock-free region reads for ChunkFlow.
  *
- * <p>Reads use positional {@link FileChannel#read(java.nio.ByteBuffer, long)} (pread64 on
- * Linux, overlapped read on Windows) and a {@link StampedLock} optimistic stamp over the
- * offset table. Writers keep vanilla's {@link RandomAccessFile} path but hold the write
- * stamp, so the shared file cursor is never touched by a reader.</p>
- *
- * <p>A {@link RegionFileLease} makes cache eviction safe: the trimmer can only close a file
- * by winning a CAS from 0 readers to closed, and a read that loses the race transparently
- * re-opens the live file through {@link RegionFileCache}. A missing chunk is therefore only
- * ever reported for a live file with offset == 0.</p>
+ * <p>Reads use positional {@link FileChannel#read(java.nio.ByteBuffer, long)}
+ * and a {@link StampedLock} optimistic stamp over the offset table. Writers use
+ * positional writes under the write stamp; the shared RandomAccessFile cursor is
+ * never touched by readers. Active reads and writes share a lock-free lease so
+ * cache eviction/shutdown only marks closed and defers the physical close to the
+ * last in-flight operation.</p>
  */
 @Mixin(RegionFile.class)
 public abstract class RegionFileMixin implements IRegionFile {
@@ -64,6 +69,9 @@ public abstract class RegionFileMixin implements IRegionFile {
 
     @Shadow
     private int[] offsets;
+
+    @Shadow
+    private int[] chunkTimestamps;
 
     @Shadow
     private List<Boolean> sectorFree;
@@ -99,17 +107,142 @@ public abstract class RegionFileMixin implements IRegionFile {
     private volatile FileChannel chunkflow$channel;
     @Unique
     private volatile long chunkflow$lastAccess = System.currentTimeMillis();
+    @Unique
+    private volatile AtomicBoolean chunkflow$physicalClosed;
+    /** Shadow of sectorFree where bit i == true means sector i is free (O(N/64) scans). */
+    @Unique
+    private volatile BitSet chunkflow$sectorFreeBits;
+    /** In-flight async save payloads keyed by (localX | (localZ << 5)) for exact read-after-write consistency. */
+    @Unique
+    private volatile java.util.concurrent.ConcurrentHashMap<Integer, byte[]> chunkflow$pendingSaves;
+
+    @Unique
+    private java.util.concurrent.ConcurrentHashMap<Integer, byte[]> chunkflow$pendingSaves() {
+        java.util.concurrent.ConcurrentHashMap<Integer, byte[]> map = this.chunkflow$pendingSaves;
+        if (map == null) {
+            synchronized (this) {
+                map = this.chunkflow$pendingSaves;
+                if (map == null) {
+                    map = new java.util.concurrent.ConcurrentHashMap<>();
+                    this.chunkflow$pendingSaves = map;
+                }
+            }
+        }
+        return map;
+    }
+
+    /**
+     * @author ChunkFlow
+     * @reason pooled zlib compression via FastZlibPool + async write on ChunkFlow-SaveNBT-*
+     *         with exact read-after-write visibility through chunkflow$pendingSaves.
+     */
+    @Overwrite
+    @Nullable
+    public java.io.DataOutputStream getChunkDataOutputStream(final int x, final int z) {
+        if (this.outOfBounds(x, z)) {
+            return null;
+        }
+        if (!ModConfig.REGION.enabled || !ModConfig.REGION.enableZlibPooling) {
+            return new java.io.DataOutputStream(new java.io.BufferedOutputStream(
+                    new java.util.zip.DeflaterOutputStream(new java.io.ByteArrayOutputStream(8096) {
+                        @Override
+                        public void close() throws IOException {
+                            chunkflow$writeInternal(x, z, this.buf, this.count);
+                        }
+                    })));
+        }
+        final int slot = (x & 31) | ((z & 31) << 5);
+        final RegionFileMixin self = this;
+        return new java.io.DataOutputStream(new java.io.ByteArrayOutputStream(8096) {
+            @Override
+            public void close() throws IOException {
+                final byte[] raw = this.buf;
+                final int rawLen = this.count;
+                if (ModConfig.ASYNC.enabled && ModConfig.ASYNC.asyncSaveNbt) {
+                    long tCopy = System.nanoTime();
+                    final byte[] rawCopy = java.util.Arrays.copyOf(raw, rawLen);
+                    com.cleanroommc.chunkflow.io.ChunkFlowMetrics.SAVE_RAW_COPY_NANOS.addAndGet(System.nanoTime() - tCopy);
+                    com.cleanroommc.chunkflow.io.ChunkFlowMetrics.SAVE_RAW_BYTES.addAndGet(rawLen);
+                    com.cleanroommc.chunkflow.io.ChunkFlowMetrics.SAVE_SUBMITTED.incrementAndGet();
+                    final java.util.concurrent.ConcurrentHashMap<Integer, byte[]> pending = self.chunkflow$pendingSaves();
+                    pending.put(slot, rawCopy);
+                    com.cleanroommc.chunkflow.io.ChunkIOExecutorHelper.submitSaveNbt(() -> {
+                        long tStart = System.nanoTime();
+                        try {
+                            long tComp = System.nanoTime();
+                            byte[] compressed = FastZlibPool.compressChunk(rawCopy, 0, rawCopy.length);
+                            com.cleanroommc.chunkflow.io.ChunkFlowMetrics.SAVE_COMPRESS_NANOS.addAndGet(System.nanoTime() - tComp);
+                            com.cleanroommc.chunkflow.io.ChunkFlowMetrics.SAVE_COMPRESSED_BYTES.addAndGet(compressed.length);
+                            long tWrite = System.nanoTime();
+                            self.chunkflow$writeInternal(x, z, compressed, compressed.length);
+                            com.cleanroommc.chunkflow.io.ChunkFlowMetrics.SAVE_WRITE_NANOS.addAndGet(System.nanoTime() - tWrite);
+                        } finally {
+                            pending.remove(slot, rawCopy);
+                            com.cleanroommc.chunkflow.io.ChunkFlowMetrics.SAVE_COMPLETED.incrementAndGet();
+                            com.cleanroommc.chunkflow.io.ChunkFlowMetrics.SAVE_MAX_NANOS.accumulateAndGet(
+                                    System.nanoTime() - tStart, Math::max);
+                        }
+                    });
+                } else {
+                    com.cleanroommc.chunkflow.io.ChunkFlowMetrics.SAVE_RAW_BYTES.addAndGet(rawLen);
+                    com.cleanroommc.chunkflow.io.ChunkFlowMetrics.SAVE_SUBMITTED.incrementAndGet();
+                    long tComp = System.nanoTime();
+                    byte[] compressed = FastZlibPool.compressChunk(raw, 0, rawLen);
+                    com.cleanroommc.chunkflow.io.ChunkFlowMetrics.SAVE_COMPRESS_NANOS.addAndGet(System.nanoTime() - tComp);
+                    com.cleanroommc.chunkflow.io.ChunkFlowMetrics.SAVE_COMPRESSED_BYTES.addAndGet(compressed.length);
+                    long tWrite = System.nanoTime();
+                    self.chunkflow$writeInternal(x, z, compressed, compressed.length);
+                    com.cleanroommc.chunkflow.io.ChunkFlowMetrics.SAVE_WRITE_NANOS.addAndGet(System.nanoTime() - tWrite);
+                    com.cleanroommc.chunkflow.io.ChunkFlowMetrics.SAVE_COMPLETED.incrementAndGet();
+                }
+            }
+        });
+    }
 
     @Inject(method = "<init>", at = @At("RETURN"))
     private void chunkflow$captureChannel(File file, CallbackInfo ci) {
         this.chunkflow$channel = this.dataFile != null ? this.dataFile.getChannel() : null;
+        if (this.dataFile == null) {
+            // Constructor swallowed an IOException; mark the lease closed so isClosed()
+            // never depends on an unsynchronized read of dataFile.
+            this.chunkflow$lease().forceClose();
+        }
+        if (this.chunkflow$physicalClosed == null) {
+            this.chunkflow$physicalClosed = new AtomicBoolean(false);
+        }
+        BitSet bits = new BitSet(this.sectorFree != null ? this.sectorFree.size() : 0);
+        if (this.sectorFree != null) {
+            for (int i = 0; i < this.sectorFree.size(); i++) {
+                if (Boolean.TRUE.equals(this.sectorFree.get(i))) {
+                    bits.set(i);
+                }
+            }
+        }
+        this.chunkflow$sectorFreeBits = bits;
     }
 
-    /**
-     * Unique-field initializers are not guaranteed to be merged into every target
-     * constructor (observed on CleanMix: the field stayed null while the overwritten
-     * methods were live). Create them lazily; the null path runs once per instance.
-     */
+    @Unique
+    private BitSet chunkflow$sectorBits() {
+        BitSet bits = this.chunkflow$sectorFreeBits;
+        if (bits == null) {
+            synchronized (this) {
+                bits = this.chunkflow$sectorFreeBits;
+                if (bits == null) {
+                    bits = new BitSet(this.sectorFree != null ? this.sectorFree.size() : 0);
+                    if (this.sectorFree != null) {
+                        for (int i = 0; i < this.sectorFree.size(); i++) {
+                            if (Boolean.TRUE.equals(this.sectorFree.get(i))) {
+                                bits.set(i);
+                            }
+                        }
+                    }
+                    this.chunkflow$sectorFreeBits = bits;
+                }
+            }
+        }
+        return bits;
+    }
+
     @Unique
     private RegionFileLease chunkflow$lease() {
         RegionFileLease lease = this.chunkflow$lease;
@@ -150,15 +283,190 @@ public abstract class RegionFileMixin implements IRegionFile {
         return lock;
     }
 
+    @Unique
+    private AtomicBoolean chunkflow$physicalClosed() {
+        AtomicBoolean closed = this.chunkflow$physicalClosed;
+        if (closed == null) {
+            synchronized (this) {
+                closed = this.chunkflow$physicalClosed;
+                if (closed == null) {
+                    closed = new AtomicBoolean(false);
+                    this.chunkflow$physicalClosed = closed;
+                }
+            }
+        }
+        return closed;
+    }
+
+    /** Batched header dirty state: flush offsets[1024]+chunkTimestamps[1024] in one 8 KiB write. */
+    @Unique
+    private volatile boolean chunkflow$headerDirty;
+    @Unique
+    private int chunkflow$dirtyHeaderCount;
+    @Unique
+    private static final int HEADER_FLUSH_THRESHOLD = 16;
+    @Unique
+    private static final int MAX_POOLED_WRITE_BUF = 262144;
+    @Unique
+    private static final byte[] ZERO_PAD = new byte[4096];
+    @Unique
+    private static final ThreadLocal<java.nio.ByteBuffer> HEADER_BUF =
+            ThreadLocal.withInitial(() -> java.nio.ByteBuffer.allocate(8192));
+    @Unique
+    private static final ThreadLocal<java.nio.ByteBuffer> SECTOR_WRITE_BUF =
+            ThreadLocal.withInitial(() -> java.nio.ByteBuffer.allocate(32768));
+
+    @Unique
+    private void chunkflow$writeAllFully(FileChannel channel, java.nio.ByteBuffer buf, long pos) throws IOException {
+        buf.flip();
+        long off = pos;
+        while (buf.hasRemaining()) {
+            off += channel.write(buf, off);
+        }
+    }
+
+    @Unique
+    private void chunkflow$flushHeaderLocked() {
+        if (!this.chunkflow$headerDirty) {
+            return;
+        }
+        FileChannel channel = this.chunkflow$channel();
+        if (channel == null || !channel.isOpen() || this.offsets == null || this.chunkTimestamps == null) {
+            return;
+        }
+        try {
+            java.nio.ByteBuffer hbuf = HEADER_BUF.get();
+            hbuf.clear();
+            for (int i = 0; i < 1024; i++) {
+                hbuf.putInt(this.offsets[i]);
+            }
+            for (int i = 0; i < 1024; i++) {
+                hbuf.putInt(this.chunkTimestamps[i]);
+            }
+            chunkflow$writeAllFully(channel, hbuf, 0L);
+            this.chunkflow$headerDirty = false;
+            this.chunkflow$dirtyHeaderCount = 0;
+        } catch (IOException ioe) {
+            ChunkFlow.LOGGER.warn("[ChunkFlow] Failed to flush batched region header for {}", this.fileName, ioe);
+        }
+    }
+
+    @Override
+    public void chunkflow$flushHeaderIfDirty() {
+        if (!this.chunkflow$headerDirty) {
+            return;
+        }
+        StampedLock lock = this.chunkflow$lock();
+        if (lock == null) {
+            return;
+        }
+        long stamp = lock.writeLock();
+        try {
+            chunkflow$flushHeaderLocked();
+        } finally {
+            lock.unlockWrite(stamp);
+        }
+    }
+
+    @Unique
+    private void chunkflow$writeSectorsContiguous(int sectorNumber, byte[] data, int length, int sectorCount) throws IOException {
+        FileChannel channel = this.chunkflow$channel();
+        if (channel == null || !channel.isOpen()) {
+            this.write(sectorNumber, data, length);
+            return;
+        }
+        int totalBytes = sectorCount * 4096;
+        java.nio.ByteBuffer buf;
+        if (totalBytes <= MAX_POOLED_WRITE_BUF) {
+            buf = SECTOR_WRITE_BUF.get();
+            if (buf.capacity() < totalBytes) {
+                int next = Math.min(MAX_POOLED_WRITE_BUF, Math.max(totalBytes, buf.capacity() << 1));
+                buf = java.nio.ByteBuffer.allocate(next);
+                SECTOR_WRITE_BUF.set(buf);
+            }
+            buf.clear();
+            buf.putInt(length + 1);
+            buf.put((byte) 2);
+            buf.put(data, 0, length);
+            int pad = totalBytes - (5 + length);
+            while (pad > 0) {
+                int chunk = Math.min(pad, ZERO_PAD.length);
+                buf.put(ZERO_PAD, 0, chunk);
+                pad -= chunk;
+            }
+        } else {
+            buf = java.nio.ByteBuffer.allocate(totalBytes);
+            buf.putInt(length + 1);
+            buf.put((byte) 2);
+            buf.put(data, 0, length);
+            // Remaining bytes in freshly allocated heap ByteBuffer are guaranteed zero-padded.
+            buf.position(totalBytes);
+        }
+        chunkflow$writeAllFully(channel, buf, (long) sectorNumber * 4096L);
+    }
+
+    @Unique
+    private void chunkflow$markHeaderDirtyLocked(int x, int z, int newOffset, int timestamp) {
+        int idx = x + z * 32;
+        if (this.offsets != null) {
+            this.offsets[idx] = newOffset;
+        }
+        if (this.chunkTimestamps != null) {
+            this.chunkTimestamps[idx] = timestamp;
+        }
+        this.chunkflow$headerDirty = true;
+        if (++this.chunkflow$dirtyHeaderCount >= HEADER_FLUSH_THRESHOLD) {
+            chunkflow$flushHeaderLocked();
+        }
+    }
+
+    /** Physical close runs exactly once, on the thread that releases the last lease. */
+    @Unique
+    private void chunkflow$maybeClosePhysical(boolean closeNow) {
+        if (!closeNow || !this.chunkflow$physicalClosed().compareAndSet(false, true)) {
+            return;
+        }
+        StampedLock lock = this.chunkflow$lock();
+        if (lock == null) {
+            this.chunkflow$channel = null;
+            RandomAccessFile raf = this.dataFile;
+            this.dataFile = null;
+            if (raf != null) {
+                try {
+                    raf.close();
+                } catch (IOException ignored) {
+                }
+            }
+            return;
+        }
+        long stamp = lock.writeLock();
+        try {
+            // Flush any buffered offsets/timestamps before closing the channel!
+            chunkflow$flushHeaderLocked();
+            this.chunkflow$channel = null;
+            RandomAccessFile raf = this.dataFile;
+            this.dataFile = null;
+            if (raf != null) {
+                try {
+                    raf.close();
+                } catch (IOException ignored) {
+                }
+            }
+        } finally {
+            lock.unlockWrite(stamp);
+        }
+    }
+
     @Override
     public boolean chunkflow$isClosed() {
-        return this.chunkflow$lease().isClosed() || this.dataFile == null;
+        return this.chunkflow$lease().isClosed();
     }
 
     @Override
     public void chunkflow$setClosed(boolean closed) {
         if (closed) {
             this.chunkflow$lease().forceClose();
+            this.chunkflow$maybeClosePhysical(this.chunkflow$lease().readers() == 0);
         }
     }
 
@@ -179,8 +487,8 @@ public abstract class RegionFileMixin implements IRegionFile {
     }
 
     @Override
-    public void chunkflow$forceCloseLease() {
-        this.chunkflow$lease().forceClose();
+    public boolean chunkflow$forceCloseLease() {
+        return this.chunkflow$lease().forceClose();
     }
 
     @Override
@@ -199,13 +507,115 @@ public abstract class RegionFileMixin implements IRegionFile {
         if (this.outOfBounds(x, z)) {
             return null;
         }
-        if (!this.chunkflow$lease().tryAcquire()) {
+        java.util.concurrent.ConcurrentHashMap<Integer, byte[]> pending = this.chunkflow$pendingSaves;
+        if (pending != null) {
+            byte[] inFlight = pending.get((x & 31) | ((z & 31) << 5));
+            if (inFlight != null) {
+                com.cleanroommc.chunkflow.io.ChunkFlowMetrics.PENDING_SAVE_HITS.incrementAndGet();
+                return new DataInputStream(new ByteArrayInputStream(inFlight));
+            }
+        }
+        if (!ModConfig.REGION.enabled) {
+            return this.chunkflow$readVanilla(x, z);
+        }
+        RegionFileLease lease = this.chunkflow$lease();
+        if (!lease.tryAcquire()) {
             return this.chunkflow$reopenAndRead(x, z);
         }
+        DataInputStream result = null;
+        boolean channelDead = false;
         try {
-            return this.chunkflow$readOnce(x, z);
+            FileChannel channel = this.chunkflow$channel();
+            if (channel == null || !channel.isOpen()) {
+                channelDead = true;
+            } else {
+                result = this.chunkflow$readOnce(x, z);
+            }
         } finally {
-            this.chunkflow$lease().release();
+            boolean closeNow = lease.release();
+            this.chunkflow$maybeClosePhysical(closeNow);
+        }
+        if (channelDead) {
+            return this.chunkflow$reopenAndRead(x, z);
+        }
+        if (result == null) {
+            FileChannel channel = this.chunkflow$channel();
+            if (channel == null || !channel.isOpen()) {
+                return this.chunkflow$reopenAndRead(x, z);
+            }
+        }
+        return result;
+    }
+
+    /** Config-disabled path: vanilla RandomAccessFile + InflaterInputStream semantics. */
+    @Unique
+    @Nullable
+    private DataInputStream chunkflow$readVanilla(int x, int z) {
+        RegionFileLease lease = this.chunkflow$lease();
+        if (!lease.tryAcquire()) {
+            return this.chunkflow$reopenAndRead(x, z);
+        }
+        DataInputStream result = null;
+        boolean dead = false;
+        try {
+            synchronized (this) {
+                long stamp = this.chunkflow$lock().readLock();
+                try {
+                    RandomAccessFile raf = this.dataFile;
+                    if (raf == null || raf.getChannel() == null || !raf.getChannel().isOpen()) {
+                        dead = true;
+                    } else {
+                        result = this.chunkflow$readVanillaLocked(raf, x, z);
+                    }
+                } finally {
+                    this.chunkflow$lock().unlockRead(stamp);
+                }
+            }
+        } finally {
+            boolean closeNow = lease.release();
+            this.chunkflow$maybeClosePhysical(closeNow);
+        }
+        if (dead) {
+            return this.chunkflow$reopenAndRead(x, z);
+        }
+        return result;
+    }
+
+    @Unique
+    @Nullable
+    private DataInputStream chunkflow$readVanillaLocked(RandomAccessFile raf, int x, int z) {
+        try {
+            int i = this.getOffset(x, z);
+            if (i == 0) {
+                return null;
+            }
+            int j = i >> 8;
+            int k = i & 255;
+            if (k == 255) {
+                raf.seek(j * 4096);
+                k = (raf.readInt() + 4) / 4096 + 1;
+            }
+            if (j + k > this.sectorFree.size()) {
+                return null;
+            }
+            raf.seek((long) j * 4096L);
+            int length = raf.readInt();
+            if (length > 4096 * k || length <= 0) {
+                return null;
+            }
+            byte compression = raf.readByte();
+            byte[] payload = new byte[length - 1];
+            raf.readFully(payload);
+            if (compression == 1) {
+                return new DataInputStream(new BufferedInputStream(
+                        new GZIPInputStream(new ByteArrayInputStream(payload))));
+            } else if (compression == 2) {
+                return new DataInputStream(new BufferedInputStream(
+                        new InflaterInputStream(new ByteArrayInputStream(payload))));
+            }
+            return null;
+        } catch (IOException e) {
+            return null;
         }
     }
 
@@ -219,6 +629,20 @@ public abstract class RegionFileMixin implements IRegionFile {
         long stamp = this.chunkflow$lock().tryOptimisticRead();
         int offset = this.getOffset(x, z);
         if (offset == 0) {
+            if (!this.chunkflow$lock().validate(stamp)) {
+                long readStamp = this.chunkflow$lock().readLock();
+                try {
+                    offset = this.getOffset(x, z);
+                    if (offset == 0) {
+                        return null;
+                    }
+                    return RegionChunkReader.read(channel, offset, this.sectorFree.size(), x, z, this.fileName.getName());
+                } catch (IOException e) {
+                    return null;
+                } finally {
+                    this.chunkflow$lock().unlockRead(readStamp);
+                }
+            }
             return null;
         }
         int sectors = this.sectorFree.size();
@@ -249,6 +673,9 @@ public abstract class RegionFileMixin implements IRegionFile {
 
         if (failure != null) {
             if (failure instanceof IOException) {
+                if (!channel.isOpen()) {
+                    return null;
+                }
                 return null;
             }
             if (failure instanceof RuntimeException) {
@@ -263,8 +690,10 @@ public abstract class RegionFileMixin implements IRegionFile {
     }
 
     /**
-     * The file was evicted between cache lookup and read. Never return a false null: open the
-     * live file and read from it instead.
+     * The file was evicted between cache lookup and read, or its channel died.
+     * Never return a false null and never open r.0.0 by accident: compute global
+     * chunk coordinates from this file name, reopen the exact same region file
+     * through the cache, then read local x,z.
      */
     @Unique
     @Nullable
@@ -273,13 +702,20 @@ public abstract class RegionFileMixin implements IRegionFile {
         if (depth >= 2 || this.fileName == null || this.fileName.getParentFile() == null) {
             return null;
         }
+        int[] regionCoords = RegionFileCacheHelper.parseRegionCoords(this.fileName);
+        if (regionCoords == null) {
+            return null;
+        }
         RegionFileMixin.chunkflow$selfHealDepth().set(depth + 1);
         try {
-            File worldDir = this.fileName.getParentFile().getParentFile();
+            File regionDir = this.fileName.getParentFile();
+            File worldDir = regionDir != null ? regionDir.getParentFile() : null;
             if (worldDir == null) {
                 return null;
             }
-            RegionFile live = RegionFileCache.createOrLoadRegionFile(worldDir, x, z);
+            int globalChunkX = (regionCoords[0] << 5) + x;
+            int globalChunkZ = (regionCoords[1] << 5) + z;
+            RegionFile live = RegionFileCache.createOrLoadRegionFile(worldDir, globalChunkX, globalChunkZ);
             if (live == null || live == (Object) this) {
                 return null;
             }
@@ -293,16 +729,80 @@ public abstract class RegionFileMixin implements IRegionFile {
 
     /**
      * @author ChunkFlow
-     * @reason keep the vanilla RandomAccessFile write path but exclude positional readers with
-     *         the write stamp, so the shared cursor and sector table stay consistent
+     * @reason keep the vanilla RandomAccessFile write path under the write stamp,
+     *         exclude positional readers, and defer physical close until all active
+     *         reads/writes drain.
      */
     @Overwrite
     protected void write(int x, int z, byte[] data, int length) {
-        long stamp = this.chunkflow$lock().writeLock();
+        this.chunkflow$writeInternal(x, z, data, length);
+    }
+
+    @Override
+    public void chunkflow$writeRaw(int x, int z, byte[] data, int length) {
+        this.chunkflow$writeInternal(x, z, data, length);
+    }
+
+    @Unique
+    private void chunkflow$writeInternal(int x, int z, byte[] data, int length) {
+        RegionFileLease lease = this.chunkflow$lease();
+        if (!lease.tryAcquire()) {
+            this.chunkflow$writeViaReopen(x, z, data, length);
+            return;
+        }
+        boolean needReopen = false;
         try {
-            this.chunkflow$writeLocked(x, z, data, length);
+            long stamp = this.chunkflow$lock().writeLock();
+            try {
+                if (this.dataFile == null || this.dataFile.getChannel() == null || !this.dataFile.getChannel().isOpen()) {
+                    needReopen = true;
+                } else {
+                    this.chunkflow$writeLocked(x, z, data, length);
+                }
+            } finally {
+                this.chunkflow$lock().unlockWrite(stamp);
+            }
         } finally {
-            this.chunkflow$lock().unlockWrite(stamp);
+            boolean closeNow = lease.release();
+            this.chunkflow$maybeClosePhysical(closeNow);
+        }
+        if (needReopen) {
+            this.chunkflow$writeViaReopen(x, z, data, length);
+        }
+    }
+
+    @Unique
+    private void chunkflow$writeViaReopen(int x, int z, byte[] data, int length) {
+        int depth = RegionFileMixin.chunkflow$selfHealDepth().get();
+        if (depth >= 2 || this.fileName == null || this.fileName.getParentFile() == null) {
+            ChunkFlow.LOGGER.warn("[ChunkFlow] Dropped write to closed region handle {} at local ({},{})", this.fileName, x, z);
+            return;
+        }
+        int[] regionCoords = RegionFileCacheHelper.parseRegionCoords(this.fileName);
+        if (regionCoords == null) {
+            return;
+        }
+        RegionFileMixin.chunkflow$selfHealDepth().set(depth + 1);
+        try {
+            File regionDir = this.fileName.getParentFile();
+            File worldDir = regionDir != null ? regionDir.getParentFile() : null;
+            if (worldDir == null) {
+                return;
+            }
+            int globalChunkX = (regionCoords[0] << 5) + x;
+            int globalChunkZ = (regionCoords[1] << 5) + z;
+            RegionFile live = RegionFileCache.createOrLoadRegionFile(worldDir, globalChunkX, globalChunkZ);
+            if (live != null && live != (Object) this) {
+                if (live instanceof IRegionFile) {
+                    ((IRegionFile) live).chunkflow$writeRaw(x, z, data, length);
+                } else {
+                    ChunkFlow.LOGGER.warn("[ChunkFlow] Live region handle {} is not an IRegionFile; dropped rerouted write", this.fileName);
+                }
+            }
+        } catch (Throwable t) {
+            ChunkFlow.LOGGER.warn("[ChunkFlow] Failed to reroute write to live region file {}", this.fileName, t);
+        } finally {
+            RegionFileMixin.chunkflow$selfHealDepth().set(depth);
         }
     }
 
@@ -318,67 +818,66 @@ public abstract class RegionFileMixin implements IRegionFile {
             }
             int l = (length + 5) / 4096 + 1;
 
-            if (l >= 256) {
-                if (!Boolean.parseBoolean(System.getProperty("forge.enableExtendedSave", "true"))) {
-                    return;
-                }
-                net.minecraftforge.fml.common.FMLLog.log.warn("Large Chunk Detected: ({}, {}) Size: {} {}",
-                        x, z, l, this.fileName);
+            if (l >= 256 && !Boolean.parseBoolean(System.getProperty("forge.enableExtendedSave", "true"))) {
+                return;
             }
 
+            int nowSec = (int) (MinecraftServer.getCurrentTimeMillis() / 1000L);
             if (j != 0 && k == l) {
-                this.write(j, data, length);
+                this.chunkflow$writeSectorsContiguous(j, data, length, l);
+                this.chunkflow$markHeaderDirtyLocked(x, z, i, nowSec);
             } else {
+                BitSet bits = this.chunkflow$sectorBits();
+                int sectorCount = this.sectorFree.size();
                 for (int i1 = 0; i1 < k; ++i1) {
-                    this.sectorFree.set(j + i1, Boolean.TRUE);
+                    int idx = j + i1;
+                    if (idx >= 0 && idx < sectorCount) {
+                        this.sectorFree.set(idx, Boolean.TRUE);
+                        bits.set(idx);
+                    }
                 }
 
-                int l1 = this.sectorFree.indexOf(Boolean.TRUE);
+                // O(N/64) contiguous free-run search via BitSet word operations (no boxing).
+                int l1 = -1;
                 int j1 = 0;
-
-                if (l1 != -1) {
-                    for (int k1 = l1; k1 < this.sectorFree.size(); ++k1) {
-                        if (j1 != 0) {
-                            if (this.sectorFree.get(k1)) {
-                                ++j1;
-                            } else {
-                                j1 = 0;
-                            }
-                        } else if (this.sectorFree.get(k1)) {
-                            l1 = k1;
-                            j1 = 1;
-                        }
-
-                        if (j1 >= l) {
-                            break;
-                        }
+                int runStart = bits.nextSetBit(0);
+                while (runStart >= 0 && runStart < sectorCount) {
+                    int runEnd = bits.nextClearBit(runStart);
+                    if (runEnd > sectorCount) {
+                        runEnd = sectorCount;
                     }
+                    if (runEnd - runStart >= l) {
+                        l1 = runStart;
+                        j1 = runEnd - runStart;
+                        break;
+                    }
+                    runStart = bits.nextSetBit(runEnd);
                 }
 
                 if (j1 >= l) {
                     j = l1;
-                    this.setOffset(x, z, l1 << 8 | (l > 255 ? 255 : l));
-
                     for (int j2 = 0; j2 < l; ++j2) {
                         this.sectorFree.set(j + j2, Boolean.FALSE);
+                        bits.clear(j + j2);
                     }
 
-                    this.write(j, data, length);
+                    // Write payload before publishing the new header offset so a crash
+                    // cannot leave the offset pointing at unwritten/garbage sectors.
+                    this.chunkflow$writeSectorsContiguous(j, data, length, l);
+                    this.chunkflow$markHeaderDirtyLocked(x, z, l1 << 8 | (l > 255 ? 255 : l), nowSec);
                 } else {
-                    this.dataFile.seek(this.dataFile.length());
                     j = this.sectorFree.size();
-
                     for (int i2 = 0; i2 < l; ++i2) {
-                        this.dataFile.write(chunkflow$empty());
                         this.sectorFree.add(Boolean.FALSE);
                     }
+                    bits.clear(j, j + l);
 
-                    this.write(j, data, length);
-                    this.setOffset(x, z, j << 8 | (l > 255 ? 255 : l));
+                    // Single contiguous padded positional write replaces per-sector empty() loop + write().
+                    this.chunkflow$writeSectorsContiguous(j, data, length, l);
+                    this.chunkflow$markHeaderDirtyLocked(x, z, j << 8 | (l > 255 ? 255 : l), nowSec);
                 }
             }
 
-            this.setChunkTimestamp(x, z, (int) (MinecraftServer.getCurrentTimeMillis() / 1000L));
             this.chunkflow$touch();
         } catch (IOException ioexception) {
             ioexception.printStackTrace();
@@ -401,32 +900,12 @@ public abstract class RegionFileMixin implements IRegionFile {
 
     /**
      * @author ChunkFlow
-     * @reason close only after readers drain; the cache lease prevents new readers
+     * @reason mark closed immediately, never spin/sleep or close under active I/O;
+     *         the last active operation performs the physical close.
      */
     @Overwrite
     public void close() throws IOException {
-        this.chunkflow$lease().forceClose();
-        long deadline = System.currentTimeMillis() + 250L;
-        while (this.chunkflow$lease().readers() > 0 && System.currentTimeMillis() < deadline) {
-            try {
-                Thread.sleep(1L);
-            } catch (InterruptedException e) {
-                Thread.currentThread().interrupt();
-                break;
-            }
-        }
-        long stamp = this.chunkflow$lock().writeLock();
-        try {
-            this.chunkflow$channel = null;
-            if (this.dataFile != null) {
-                try {
-                    this.dataFile.close();
-                } finally {
-                    this.dataFile = null;
-                }
-            }
-        } finally {
-            this.chunkflow$lock().unlockWrite(stamp);
-        }
+        boolean closeNow = this.chunkflow$lease().forceClose();
+        this.chunkflow$maybeClosePhysical(closeNow);
     }
 }

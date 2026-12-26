@@ -1,5 +1,7 @@
 package com.cleanroommc.chunkflow.io;
 
+import com.cleanroommc.chunkflow.config.ModConfig;
+
 import java.io.BufferedInputStream;
 import java.io.ByteArrayInputStream;
 import java.io.DataInputStream;
@@ -8,42 +10,28 @@ import java.io.IOException;
 import java.nio.ByteBuffer;
 import java.nio.channels.FileChannel;
 import java.util.zip.GZIPInputStream;
+import java.util.zip.InflaterInputStream;
 
 /**
  * Lock-free positional region-chunk reader.
  *
- * <p>Vanilla uses a shared {@code RandomAccessFile} cursor, so every read must take the
- * {@code RegionFile} monitor. This reader instead issues positional {@code FileChannel.read}
- * calls ({@code pread64} / overlapped read), which never touch the file pointer and can run
- * concurrently on the same {@code .mca}.</p>
- *
- * <p>The offset table already stores the allocated sector count, so the whole chunk is read
- * with one syscall into a thread-local direct buffer; the 5-byte header is parsed in memory.</p>
- *
- * <p>Plain Java 8, no Minecraft types: the RegionFile mixin delegates here so the format
- * logic is testable without a game runtime.</p>
+ * <p>Reads are positional {@code FileChannel.read} calls ({@code pread64}) and never touch
+ * the shared {@code RandomAccessFile} cursor. The 5-byte header is read first, then the exact
+ * payload length is read, so Forge extended-save chunks larger than 2 MiB are handled without
+ * a fixed sector cap.</p>
  */
 public final class RegionChunkReader {
 
-    /** 255 sectors is the on-disk cap; extended saves can be larger (2 MiB buffer). */
-    private static final int MAX_SECTORS = 512;
-    private static final int BUFFER_BYTES = MAX_SECTORS * 4096;
-
-    private static final ThreadLocal<ByteBuffer> BUFFER =
-            ThreadLocal.withInitial(() -> ByteBuffer.allocateDirect(BUFFER_BYTES));
+    private static final ThreadLocal<ByteBuffer> HEADER =
+            ThreadLocal.withInitial(() -> ByteBuffer.allocateDirect(5));
+    private static final int MAX_POOLED_PAYLOAD = 262144;
+    private static final ThreadLocal<byte[]> PAYLOAD_SCRATCH =
+            ThreadLocal.withInitial(() -> new byte[65536]);
+    private static final int MAX_CHUNK_BYTES = 256 * 1024 * 1024;
 
     private RegionChunkReader() {
     }
 
-    /**
-     * @param channel       positional channel for the region file
-     * @param offsetEntry   the 32-bit value from {@code offsets[index]}
-     * @param sectorsInFile {@code sectorFree.size()} (file length / 4096)
-     * @param x             chunk x inside the region (for diagnostics)
-     * @param z             chunk z inside the region
-     * @param fileName      region file name (for diagnostics)
-     * @return decompressed stream, or {@code null} only for a live chunk with offset 0
-     */
     public static DataInputStream read(FileChannel channel, int offsetEntry, int sectorsInFile,
                                        int x, int z, String fileName) throws IOException {
         int sector = offsetEntry >>> 8;
@@ -51,51 +39,66 @@ public final class RegionChunkReader {
         if (sector <= 0 || sectors <= 0) {
             return null;
         }
-        if (sector + sectors > sectorsInFile) {
+        long fileSize = channel.size();
+        long sectorPos = (long) sector * 4096L;
+        if (sectors != 255 && sector + sectors > sectorsInFile) {
             throw new IOException("Invalid chunk (" + x + "," + z + ") offset " + sector
                     + " sectors " + sectors + " runs off end of " + fileName);
         }
-
-        ByteBuffer buffer = BUFFER.get();
-        int want = Math.min(sectors, MAX_SECTORS) * 4096;
-        buffer.clear();
-        buffer.limit(Math.min(want, buffer.capacity()));
-        readFully(channel, buffer, (long) sector * 4096L);
-
-        int length = buffer.getInt(0);
-        byte compression = buffer.get(4);
-
-        // Low byte == 255 means the on-disk sector count is saturated; the exact length is
-        // stored in the first four bytes. Re-read once with the real size if it is bigger.
-        if (sectors == 255) {
-            int realSectors = (length + 4) / 4096 + 1;
-            if (realSectors * 4096 > buffer.capacity()) {
-                throw new IOException("Chunk (" + x + "," + z + ") too large for region reader: "
-                        + realSectors + " sectors in " + fileName);
-            }
-            if (realSectors * 4096 > want) {
-                buffer.clear();
-                buffer.limit(realSectors * 4096);
-                readFully(channel, buffer, (long) sector * 4096L);
-            }
-            sectors = realSectors;
+        if (sectorPos + 5L > fileSize) {
+            throw new IOException("Invalid chunk (" + x + "," + z + ") header past EOF in " + fileName);
         }
 
-        if (length <= 0) {
+        ByteBuffer header = HEADER.get();
+        header.clear();
+        readFully(channel, header, sectorPos);
+        header.flip();
+        int length = header.getInt(0);
+        byte compression = header.get(4);
+
+        if (length <= 0 || length - 1 > MAX_CHUNK_BYTES) {
             throw new IOException("Invalid chunk (" + x + "," + z + ") size " + length + " in " + fileName);
         }
-        if (length > sectors * 4096) {
+        if (sectors != 255 && length > sectors * 4096) {
             throw new IOException("Invalid chunk (" + x + "," + z + ") size " + length + " > "
                     + (sectors * 4096) + " in " + fileName);
         }
+        if (sectors == 255) {
+            int realSectors = (length + 4) / 4096 + 1;
+            if (sectorPos + (long) realSectors * 4096L > fileSize && sectorPos + 5L + (length - 1L) > fileSize) {
+                throw new IOException("Truncated extended chunk (" + x + "," + z + ") in " + fileName);
+            }
+        }
+        if (sectorPos + 5L + (length - 1L) > fileSize) {
+            throw new IOException("Truncated chunk (" + x + "," + z + ") payload in " + fileName);
+        }
 
-        byte[] payload = new byte[length - 1];
-        ByteBuffer view = buffer.duplicate();
-        view.position(5);
-        view.get(payload);
+        int payloadLen = length - 1;
+        boolean fastZlib = compression == 2 && ModConfig.REGION.enabled && ModConfig.REGION.enableFastDecompression;
+        if (fastZlib) {
+            byte[] payload;
+            if (payloadLen <= MAX_POOLED_PAYLOAD) {
+                payload = PAYLOAD_SCRATCH.get();
+                if (payload.length < payloadLen) {
+                    int next = Math.min(MAX_POOLED_PAYLOAD, Math.max(payloadLen, payload.length << 1));
+                    payload = new byte[next];
+                    PAYLOAD_SCRATCH.set(payload);
+                }
+            } else {
+                payload = new byte[payloadLen];
+            }
+            readFully(channel, ByteBuffer.wrap(payload, 0, payloadLen), sectorPos + 5L);
+            // FastZlibPool.decompressChunk copies out exact decompressed bytes immediately
+            // and never retains a reference to payload.
+            return FastZlibPool.decompressChunk(payload, 0, payloadLen);
+        }
+
+        byte[] payload = new byte[payloadLen];
+        readFully(channel, ByteBuffer.wrap(payload), sectorPos + 5L);
 
         if (compression == 2) {
-            return FastZlibPool.decompressChunk(payload, 0, payload.length);
+            return new DataInputStream(new BufferedInputStream(
+                    new InflaterInputStream(new ByteArrayInputStream(payload))));
         }
         if (compression == 1) {
             return new DataInputStream(new BufferedInputStream(
