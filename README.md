@@ -1,3 +1,16 @@
+> [!WARNING]
+> ### HARD MUTUAL DEPENDENCY, EXCLUSIVE TARGET & EXPERIMENTAL DISCLAIMER
+> **Project status: indefinite hiatus** (no longer actively maintained, though all previously reported chunk/dimension corruption issues are resolved and performance is solid).
+>
+> **All three Flow mods MUST be installed together — removing any one prevents startup.**
+> - **[ChunkFlow](https://github.com/Brilliafy/ChunkFlow)** (`chunkflow`) **REQUIRES** both **[OTG-Flow](https://github.com/Brilliafy/OTG-Flow)** (`openterraingenerator`) and **[WorldFlow](https://github.com/Brilliafy/WorldFlow)** (`worldflow`).
+> - **[OTG-Flow](https://github.com/Brilliafy/OTG-Flow)** and **[WorldFlow](https://github.com/Brilliafy/WorldFlow)** both **REQUIRE** **ChunkFlow** (and stock `OpenTerrainGenerator 9.7` is rejected at startup).
+> - **Enforced in JAR:** Forge loads them in an acyclic DAG (`openterraingenerator` -> `chunkflow` -> `worldflow`) via `required-after`, and runtime `FMLPreInitializationEvent` checks fail cleanly via `MissingModsException` if any companion is missing.
+>
+> **Made EXCLUSIVELY for `RLCraft Dregora v1.2.0-beta-3.1`.**
+>
+> **ALWAYS BACK UP YOUR WORLDS before installing or updating.** Tested across **Overworld, Nether, The End, Lost Cities, The Aether, and The Underneath**, but still **should be considered experimental**.
+
 <div align="center">
 
 <table style="display: inline-table; border: 1px solid #10b981; border-radius: 8px; background-color: rgba(16, 185, 129, 0.08); padding: 8px 16px; margin: 12px auto;">

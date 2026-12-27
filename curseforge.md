@@ -1,8 +1,21 @@
 # ChunkFlow
 
-**Lock-Free Region I/O, Async Save NBT, Pooled Zlib & Directional Chunk Streaming for Minecraft 1.12.2**
+**WARNING: HARD MUTUAL DEPENDENCY, EXCLUSIVE TARGET & EXPERIMENTAL DISCLAIMER**
 
-ChunkFlow rewrites how Minecraft 1.12.2 reads, compresses, saves, and prioritizes chunks on Cleanroom and Forge. Pair it with **[WorldFlow](https://www.curseforge.com/minecraft/mc-mods/worldflow)** and **[OTG-Flow](https://github.com/Brilliafy/OTG-Flow)** for end-to-end multi-core chunk generation and disk I/O across Overworld, Nether, The End, The Aether, The Underneath, and Lost Cities.
+*Project status: indefinite hiatus (no longer actively maintained, though all previously reported chunk/dimension corruption issues are resolved and performance is solid).*
+
+All three Flow mods MUST be installed together. Removing any one stops startup:
+- **[ChunkFlow](https://github.com/Brilliafy/ChunkFlow)** (`chunkflow`) **REQUIRES** both **[OTG-Flow](https://github.com/Brilliafy/OTG-Flow)** (`openterraingenerator`) and **[WorldFlow](https://github.com/Brilliafy/WorldFlow)** (`worldflow`).
+- **[OTG-Flow](https://github.com/Brilliafy/OTG-Flow)** and **[WorldFlow](https://github.com/Brilliafy/WorldFlow)** both **REQUIRE** **ChunkFlow** (stock `OpenTerrainGenerator 9.7` is rejected at startup).
+- Enforced directly in the JARs via acyclic Forge `required-after` ordering (`openterraingenerator` -> `chunkflow` -> `worldflow`) plus runtime `MissingModsException` checks in `FMLPreInitializationEvent`.
+
+**Made EXCLUSIVELY for `RLCraft Dregora v1.2.0-beta-3.1`.**
+
+**ALWAYS BACK UP YOUR WORLDS before installing or updating.** Tested across **Overworld, Nether, The End, Lost Cities, The Aether, and The Underneath**, but still **should be considered experimental**.
+
+---
+
+ChunkFlow rewrites how Minecraft 1.12.2 reads, compresses, saves, and prioritizes chunks on Cleanroom and Forge. Together with **[WorldFlow](https://github.com/Brilliafy/WorldFlow)** and **[OTG-Flow](https://github.com/Brilliafy/OTG-Flow)**, it powers end-to-end multi-core chunk generation and disk I/O across Overworld, Nether, The End, The Aether, The Underneath, and Lost Cities.
 
 ## What ChunkFlow Improves
 
@@ -19,7 +32,7 @@ ChunkFlow rewrites how Minecraft 1.12.2 reads, compresses, saves, and prioritize
 
 ## Measured Performance
 
-Verified with `RegionTorture` (8 worker threads, 32,000 random reads across real `.mca` files) and the shared `model_check.py` suite (75 / 75 pass):
+Verified with `RegionTorture` (8 worker threads, 32,000 random reads across real `.mca` files) and the shared `model_check.py` suite (**79 / 79 pass**):
 
 | Metric | Vanilla / Standard Forge | ChunkFlow 1.0.1 | Improvement |
 | :--- | :--- | :--- | :--- |
@@ -31,6 +44,9 @@ Verified with `RegionTorture` (8 worker threads, 32,000 random reads across real
 
 ## Requirements, Commands, and Compatibility
 
-Requires Minecraft `1.12.2`, Cleanroom `0.6.x+` or Forge `14.23.5.2847+`, and MixinBooter `10.2+` (Java 8 through 25). Fully server-side compatible (clients do not need it to join). Use `/chunkflow` (aliases `/chunkpipe`, `/cpipeline`) for `stats`, `threads`, `toggle`, `region`, `directional`, and `reload`. Compatible with **WorldFlow**, **OTG-Flow**, **Chunk-Pregenerator**, **SpongeForge**, **VintageFix**, **Alfheim**, **Actinium**, **Celeritas**, and **OptiFine**.
+Requires Minecraft `1.12.2`, Cleanroom `0.6.x+` or Forge `14.23.5.2864+`, MixinBooter `10.2+` (Java 8 through 25), and **all three jars installed together**:
+- `chunkflow-1.0.1.jar`
+- `worldflow-1.0.3.jar` ([WorldFlow](https://github.com/Brilliafy/WorldFlow))
+- `OTG-Flow-1.12.2-v9.7.1V.jar` ([OTG-Flow](https://github.com/Brilliafy/OTG-Flow))
 
-Licensed under **GPL-3.0**. Source and issue tracker on [GitHub](https://github.com/Brilliafy/ChunkFlow).
+Use `/chunkflow` (aliases `/chunkpipe`, `/cpipeline`) for `stats`, `threads`, `toggle`, `region`, `directional`, and `reload`. Licensed under **GPL-3.0**. Source and issue tracker on [GitHub](https://github.com/Brilliafy/ChunkFlow).

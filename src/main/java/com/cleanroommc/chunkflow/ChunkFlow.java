@@ -6,14 +6,22 @@ import com.cleanroommc.chunkflow.io.ChunkIOExecutorHelper;
 import com.cleanroommc.chunkflow.io.RegionFileCacheHelper;
 import net.minecraftforge.common.MinecraftForge;
 import net.minecraftforge.event.world.WorldEvent;
+import net.minecraftforge.fml.common.Loader;
+import net.minecraftforge.fml.common.MissingModsException;
 import net.minecraftforge.fml.common.Mod;
 import net.minecraftforge.fml.common.event.FMLInitializationEvent;
+import net.minecraftforge.fml.common.event.FMLPreInitializationEvent;
 import net.minecraftforge.fml.common.event.FMLServerStartingEvent;
 import net.minecraftforge.fml.common.event.FMLServerStoppingEvent;
 import net.minecraftforge.fml.common.eventhandler.SubscribeEvent;
+import net.minecraftforge.fml.common.versioning.ArtifactVersion;
+import net.minecraftforge.fml.common.versioning.DefaultArtifactVersion;
 import org.apache.logging.log4j.LogManager;
 import org.apache.logging.log4j.Logger;
 
+import java.util.Collections;
+import java.util.HashSet;
+import java.util.Set;
 import java.util.concurrent.ThreadPoolExecutor;
 
 /**
@@ -35,7 +43,8 @@ import java.util.concurrent.ThreadPoolExecutor;
         modid = ChunkFlow.MOD_ID,
         name = ChunkFlow.MOD_NAME,
         version = ChunkFlow.VERSION,
-        acceptableRemoteVersions = "*"
+        acceptableRemoteVersions = "*",
+        dependencies = "required-after:openterraingenerator"
 )
 public class ChunkFlow {
 
@@ -49,6 +58,32 @@ public class ChunkFlow {
 
     @Mod.Instance(MOD_ID)
     public static ChunkFlow instance;
+
+    @Mod.EventHandler
+    public void preInit(FMLPreInitializationEvent event) {
+        // Companion check: ChunkFlow, WorldFlow, and OTG-Flow must be installed together.
+        // Avoids circular required-after in Forge's topological sorter while hard-failing cleanly.
+        if (!Loader.isModLoaded("worldflow")) {
+            Set<ArtifactVersion> missing = new HashSet<ArtifactVersion>(
+                    Collections.singletonList(new DefaultArtifactVersion("worldflow", true)));
+            String msg = "[ChunkFlow] FATAL: WorldFlow (worldflow) is REQUIRED alongside ChunkFlow and OTG-Flow.";
+            LOGGER.fatal(msg);
+            throw new MissingModsException(missing, MOD_ID, MOD_NAME);
+        }
+        boolean flowOk = false;
+        try {
+            Class<?> marker = Class.forName("com.pg85.otg.OTGFlow", false, ChunkFlow.class.getClassLoader());
+            Object res = marker.getMethod("isFlowEdition").invoke(null);
+            flowOk = Boolean.TRUE.equals(res);
+        } catch (Throwable ignored) {
+            flowOk = false;
+        }
+        if (!flowOk) {
+            String msg = "[ChunkFlow] FATAL: OTG-Flow (Flow Edition) is REQUIRED. Stock OpenTerrainGenerator 9.7 is NOT supported. Remove stock OTG and install OTG-Flow-1.12.2-v9.7.1V.jar (or newer).";
+            LOGGER.fatal(msg);
+            throw new IllegalStateException(msg);
+        }
+    }
 
     @Mod.EventHandler
     public void init(FMLInitializationEvent event) {
