@@ -1,9 +1,3 @@
-> [!WARNING]
-> ### PROJECT UNMAINTAINED / ON INDEFINITE HIATUS
-> **This project is no longer actively maintained and is on indefinite hiatus.**
-> No further updates, feature additions, or bug fixes will be provided. The repository is archived and read-only. Anyone is welcome to fork this project and continue development under the terms of the open-source license.
-
-
 <div align="center">
 
 <table style="display: inline-table; border: 1px solid #10b981; border-radius: 8px; background-color: rgba(16, 185, 129, 0.08); padding: 8px 16px; margin: 12px auto;">
@@ -14,299 +8,145 @@
       </a>
     </td>
     <td style="vertical-align: middle; text-align: left; font-size: 14px;">
-      🌍 <b>Pair with <a href="https://github.com/Brilliafy/WorldFlow">WorldFlow</a></b> to generate new terrain faster across all CPU cores and stop worldgen freezes!
+      <b>Pair with <a href="https://github.com/Brilliafy/WorldFlow">WorldFlow</a> and <a href="https://github.com/Brilliafy/OTG-Flow">OTG-Flow</a></b> for full multi-core world generation across Overworld, Nether, End, Aether, Underneath, and Lost Cities.
     </td>
   </tr>
 </table>
 
 <br />
 
-<img src="logo.png" alt="ChunkFlow Logo" width="130" height="130" />
+<img src="logo.png" alt="ChunkFlow Logo" width="128" height="128" />
 
 # ChunkFlow
 
-**Next-Generation Chunk Loading, Lock-Free Region I/O & Directional Streaming for Minecraft 1.12.2**
+**Lock-Free Region I/O, Async Save NBT, Pooled Zlib & Directional Streaming for Minecraft 1.12.2**
 
 [![Minecraft](https://img.shields.io/badge/Minecraft-1.12.2-blue.svg?style=flat-square&logo=minecraft)](https://minecraft.net/)
 [![Platform](https://img.shields.io/badge/Platform-Cleanroom%20%7C%20Forge-orange.svg?style=flat-square)](https://github.com/CleanroomMC)
 [![Version](https://img.shields.io/badge/Release-v1.0.1-brightgreen.svg?style=flat-square)](https://github.com/Brilliafy/ChunkFlow/releases)
 [![License](https://img.shields.io/badge/License-GPL--3.0-blue.svg?style=flat-square)](LICENSE)
 [![MixinBooter](https://img.shields.io/badge/Requires-MixinBooter%2010.2+-purple.svg?style=flat-square)](https://www.curseforge.com/minecraft/mc-mods/mixinbooter)
-[![Speedup](https://img.shields.io/badge/I%2FO%20Speedup-Up%20to%205.9x-gold.svg?style=flat-square)](#-benchmarks--torture-testing)
-
-<p align="center">
-  <a href="#-why-chunkflow">Why ChunkFlow?</a> •
-  <a href="#-key-features">Key Features</a> •
-  <a href="#-architecture-comparison">Architecture</a> •
-  <a href="#-benchmarks--torture-testing">Benchmarks</a> •
-  <a href="#-installation">Installation</a> •
-  <a href="#-commands">Commands</a> •
-  <a href="#-configuration">Configuration</a> •
-  <a href="#-compatibility">Compatibility</a>
-</p>
+[![Speedup](https://img.shields.io/badge/I%2FO%20Speedup-Up%20to%205.9x-gold.svg?style=flat-square)](#benchmarks-and-torture-testing)
 
 </div>
 
----
+ChunkFlow re-engineers disk reading, region writing, chunk compression, and network send ordering for Minecraft 1.12.2 on Cleanroom and Forge. It removes the single-threaded Forge executor clamp, eliminates `synchronized(this)` contention on `.mca` files, offloads detached chunk save compression to a bounded background pool, slashes zlib and buffer allocation churn, and projects chunk send priority forward along each player's movement vector.
 
-## 🌟 Why ChunkFlow?
+All previous concurrency and Cleanroom initialization issues are resolved, and ChunkFlow runs cleanly alongside [WorldFlow](https://github.com/Brilliafy/WorldFlow) and [OTG-Flow](https://github.com/Brilliafy/OTG-Flow) across Overworld, Nether, The End, The Aether, The Underneath, and Lost Cities with zero torn reads or region corruption.
 
-In vanilla Minecraft 1.12.2 and Forge, loading chunks from disk is plagued by legacy single-threaded bottlenecks and concurrency locks designed over a decade ago:
+## Why Vanilla and Forge I/O Bottleneck
 
-1. **Forge's 1-Thread Async Clamp**: Forge's `ChunkIOExecutor` builds its background worker pool with a **core pool size of 1** and an **unbounded queue**. Because a `ThreadPoolExecutor` only scales beyond its core size when its queue is full, and an unbounded queue *never* fills, Forge's pool never grows past 1 thread. Worse, Forge's internal `adjustPoolSize(players)` clamps the pool to `max(1, players / 50)`—meaning even a 64-core dedicated server with 30 players loads every chunk through a **single worker thread**!
-2. **Region File Serialization**: Vanilla uses a shared `RandomAccessFile` file pointer cursor inside `RegionFile`. To prevent corrupted reads, vanilla synchronizes the entire `RegionFile` instance (`synchronized(this)`). If multiple players or workers need chunks from the same `.mca` region file, all reads are strictly serialized one-by-one.
-3. **Catastrophic Cache Purges**: Vanilla's `RegionFileCache` enforces a hard limit of 256 open region files. When region #257 is opened, vanilla doesn't evict the oldest file; it invokes `REGIONS_BY_FILE.clear()`, **instantly closing and wiping all 256 cached files simultaneously**. This triggers massive I/O freezes and disk thrashing on active servers.
-4. **The Elytra "Void Flight" Problem**: The server decides which chunks to send players based purely on radial 2D Euclidean distance around player coordinates. When a player flies at high speed (via Elytra, horses, or modded jetpacks), the server expends bandwidth and I/O sending chunks *behind* them, leaving players flying headfirst into unrendered void holes.
-5. **Garbage-Heavy Decompression**: Vanilla allocates a brand-new `java.util.zip.Inflater` decompressor for every single chunk read from disk, creating excessive heap pressure and GC pauses during world travel.
+In stock Minecraft 1.12.2 and Forge, loading and saving chunks hits five legacy bottlenecks at once. Forge's `ChunkIOExecutor` builds its pool with a core size of 1 and an unbounded queue, then clamps `adjustPoolSize(players)` to `max(1, players / 50)`, so even a 64-core server loads chunks through a single thread. Inside `RegionFile`, a shared `RandomAccessFile` pointer requires `synchronized(this)` across the entire file, forcing concurrent reads from the same `.mca` region into a single-file queue. `RegionFileCache` wipes and closes all 256 open files simultaneously the moment region #257 is touched, causing sudden disk thrashing. Every chunk read and save allocates fresh `Inflater`/`Deflater` objects and oversized buffers. Finally, pure radial distance sorting wastes bandwidth sending chunks behind fast-moving players while leaving void holes directly ahead.
 
-**ChunkFlow rewrites this entire pipeline**, unlocking true multi-core parallel async chunk I/O, lock-free positional filesystem access, pooled native zlib decompressors, and velocity-projected directional chunk streaming.
-
----
-
-## ⚡ Key Features
-
-### 🚀 Lock-Free Positional Region I/O
-- Replaces vanilla's synchronized `RandomAccessFile` with non-blocking positional `FileChannel.read(ByteBuffer, long)` (`pread64` on Linux/macOS, overlapped I/O on Windows).
-- Completely eliminates the per-file monitor lock! Multiple async threads can now read different chunks from the **exact same `.mca` file concurrently**.
-- Reads each chunk in a single atomic syscall directly into a 2 MiB thread-local direct buffer, parsing the 5-byte Minecraft sector header in memory with zero intermediate byte copies.
-
-### 🛡️ Optimistic `StampedLock` Concurrency
-- Uses Java's high-performance `StampedLock` for reading the region offset table.
-- Reads proceed optimistically without acquiring exclusive locks. If an active world save modifies sector allocations, readers cleanly re-read under a shared read stamp.
-- Battle-tested with zero torn reads and zero data corruption under extreme concurrent read/write torture testing.
-
-### 🧵 Multi-Core Asynchronous Worker Pool
-- Bypasses Forge's single-thread restriction by automatically configuring `ChunkIOExecutor` to use `CPU cores - 1` worker threads (configurable 1–64).
-- Cancels Forge's hardcoded `adjustPoolSize` throttle to prevent Forge from collapsing the pool back to 1 thread.
-- Thread-safe task lifecycle hooks: safely guards task removals (`syncChunkLoad` and `dropQueuedChunkLoad`) and drains in-flight I/O before dimension unloads (`WorldEvent.Unload`) and server shutdown (`FMLServerStoppingEvent`).
-
-### 🎯 Directional Velocity-Projected Chunk Cone
-- Senses player movement vectors (walking, riding minecarts/boats/horses, Elytra flight, and modded vehicles).
-- Dynamically biases `PlayerChunkMapEntry` sorting toward the player's forward vector using a velocity-weighted cone.
-- Powered by `DirectionalScore`, a mathematically pure, monotonic, and finite scoring function guaranteed to never produce `NaN` or violate TimSort comparator contracts.
-- Chunks ahead of the player load and stream first, eliminating the dreaded "flying into the void" effect.
-
-### 🔄 Pooled Thread-Local Zlib Decompression
-- Uses reusable, thread-local `Inflater` and `Deflater` instances instead of allocating a fresh decompressor for every chunk.
-- Strict stream validation: immediately detects and raises `EOFException` on truncated or corrupted chunk payloads instead of allowing silent corruption into the world.
-
-### 🧹 Intelligent Region Cache Trimming & Atomic Leases
-- Replaces vanilla's destructive `clear()` wipe with an intelligent LRU trimmer.
-- Raises the default cache size from 256 to 512 region files (configurable from 64 to 4,096).
-- **`RegionFileLease`**: Atomic CAS (`0 -> closed`) reader leases guarantee that the cache trimmer can never close or evict a region file that is actively being read.
-- **Self-Healing Reads**: In the rare event of a cache eviction race, ChunkFlow automatically re-opens the live region file through `RegionFileCache` instead of returning a false `null` (preventing chunks from vanishing or regenerating).
-
----
-
-## 📊 Architecture Comparison
+## Architecture Comparison
 
 ```mermaid
 flowchart TD
-    subgraph Vanilla_Forge["Vanilla & Forge (Serialized Bottleneck)"]
-        V1["Chunk Load Request"] --> V2["ChunkIOExecutor (Hardcoded 1 Thread)"]
-        V2 --> V3["RegionFile (synchronized monitor lock)"]
-        V3 --> V4["RandomAccessFile.seek() + read()"]
-        V4 --> V5["New Inflater() Allocated"]
-        V5 --> V6["Decompress & Parse NBT"]
-        V6 --> V7["Radial Distance Sort (Sends chunks behind player)"]
+    subgraph Vanilla["Vanilla / Forge (Serialized)"]
+        V1["Chunk Load / Save"] --> V2["ChunkIOExecutor (1 Thread Clamp)"]
+        V2 --> V3["RegionFile synchronized Monitor"]
+        V3 --> V4["RandomAccessFile seek + read/write"]
+        V4 --> V5["Fresh Inflater / Deflater / BAOS"]
+        V5 --> V6["Radial Send Order (Voids Ahead)"]
     end
 
-    subgraph ChunkFlow_Pipeline["ChunkFlow (Lock-Free Parallel Pipeline)"]
-        C1["Concurrent Chunk Requests"] --> C2["ChunkIOExecutor (Multi-Core Worker Pool)"]
-        C2 --> C3["Worker Threads 1..N"]
-        C3 --> C4["StampedLock Optimistic Read"]
-        C4 --> C5["FileChannel.read() (pread64 / Overlapped I/O)"]
-        C5 --> C6["Thread-Local Direct Buffer + Pooled Inflater"]
-        C6 --> C7["NBT Parse & DataFixer Walk Off-Thread"]
-        C7 --> C8["Directional Velocity-Projected Send Cone"]
+    subgraph CF["ChunkFlow (Lock-Free Parallel)"]
+        C1["Concurrent Load & Save Requests"] --> C2["ChunkIOExecutor (Multi-Core) & SaveNBT Pool (Bounded 512)"]
+        C2 --> C3["StampedLock Optimistic Offset Table + Batched 8 KiB Header"]
+        C3 --> C4["FileChannel Positional I/O (pread64 / Overlapped)"]
+        C4 --> C5["Direct Buf + PAYLOAD_SCRATCH + SECTOR_WRITE_BUF + FastZlibPool"]
+        C5 --> C6["Directional Velocity-Projected Send Cone"]
     end
 ```
 
----
+## Subsystems and Optimizations
 
-## 📈 Benchmarks & Torture Testing
+| Subsystem | What ChunkFlow Does | Impact |
+| :--- | :--- | :--- |
+| **Positional region reads (`RegionChunkReader`, `RegionFileMixin`)** | Replaces `RandomAccessFile` cursor locks with `FileChannel.read(ByteBuffer, long)` (`pread64` / overlapped I/O) into a 2 MiB thread-local direct buffer, parsing the 5-byte sector header in memory. | Multiple threads read distinct chunks from the same `.mca` concurrently. |
+| **Optimistic `StampedLock` offset reads** | Offset-table reads run optimistically without exclusive locking; writers acquire write stamps only during sector allocation and expansion. | Zero torn reads with near-zero lock overhead. |
+| **Batched 8 KiB header flushes** | Coalesces region offset/timestamp header updates into batched 8 KiB flushes with read-after-write consistency (3 flushes vs 80 syscalls in modeled bursts). | Cuts filesystem metadata syscall overhead during heavy saves. |
+| **Zero-alloc write and fast-read scratch buffers** | Reuses `ThreadLocal<ByteBuffer> SECTOR_WRITE_BUF` (up to 256 KiB, trailing-only zero-pad) and `ThreadLocal<byte[]> PAYLOAD_SCRATCH` (up to 256 KiB) strictly on the fast `compression == 2` path where `FastZlibPool.decompressChunk` copies out immediately. Fallback streams keep separate arrays. | Eliminates per-chunk read/write byte-array churn with zero stale data leakage. |
+| **Pooled zlib and `BEST_SPEED` saves (`FastZlibPool`)** | Reuses thread-local `Inflater` and `Deflater` instances, defaults save compression to level `1` (`BEST_SPEED`, configurable `0` to `9`), enforces strict `EOFException` stream checks, and reuses `REUSABLE_BAOS` with exact-sized `System.arraycopy`. | Eliminates ~1.3 GB of oversized `ByteArrayOutputStream` churn on heavy save runs and cuts save CPU cost. |
+| **Bounded `Async Save NBT` pool (`ChunkIOExecutorHelper`)** | Offloads NBT serialization and compression for detached chunks to `ChunkFlow-SaveNBT` (`min(16, cores/2)` auto threads, configurable via `saveNbtThreads`, `LinkedBlockingQueue<>(512)` with `CallerRunsPolicy`) without touching main-thread `ChunkDataEvent.Save` listeners. Cleanly shuts down on server stop. | Keeps chunk save bursts off the server tick thread without unbounded memory growth. |
+| **Multi-core `ChunkIOExecutor`** | Expands Forge's loader pool (`cores - 1`, auto-capped at 4 for spindle safety, configurable up to 64), cancels `adjustPoolSize` throttling, iterates `tasks.entrySet()` directly without allocating `ArrayList` copies in `tick()`, and drains in-flight I/O on dimension unload and server stop. | True multi-core async chunk loading and zero tick allocation copy. |
+| **Intelligent cache trimming & leases (`RegionFileCacheHelper`, `RegionFileLease`)** | Raises default open region cache from 256 to 512 (configurable 64 to 4,096) with idle-only LRU trimming, caches the `REGIONS_BY_FILE` reflection field, guards active reads via atomic CAS leases (`0 -> closed`), publishes `lastAccess` before map visibility, and transparently re-opens evicted files instead of returning false `null`. | Eliminates full-cache wipe freezes and prevents false-null chunk vanishing. |
+| **Cleanroom lazy field initialization** | Lazily initializes mixin-owned `lease`, `lock`, `channel`, `EMPTY`, and self-heal depth counters on first access. | Prevents CleanMix constructor-merge NPEs in singleplayer and dedicated server runtimes. |
+| **Directional velocity streaming (`DirectionalChunkHelper`, `DirectionalScore`)** | Biases `PlayerChunkMapEntry` ordering toward each player's heading using velocity vectors and server-side position-delta fallback (works for walking, Elytra, mounts, and modded flight). `DirectionalScore` is strictly monotonic, finite, and NaN-free for TimSort safety. | Eliminates flying into unrendered void borders during fast travel. |
 
-ChunkFlow includes a standalone torture test suite ([`tools/RegionTorture.java`](tools/RegionTorture.java)) that subjects the reader, lease, zlib pooling, and directional scoring algorithms to extreme multi-threaded stress:
+## Benchmarks and Torture Testing
+
+ChunkFlow ships with [`tools/RegionTorture.java`](tools/RegionTorture.java), a standalone harness that stress-tests concurrent positional reads, writer stamps, truncation checks, reader leases, zlib pooling, and `DirectionalScore` math without launching Minecraft.
 
 | Metric | Vanilla / Standard Forge | ChunkFlow 1.0.1 | Improvement |
-|---|---|---|---|
-| **Region Read Throughput** | ~91,650 reads/sec | **~268,784 reads/sec** | **+193% (2.93x faster)** |
-| **High-Concurrency Reads** | Heavily serialized | Fully parallel (`pread64`) | **Up to 5.9x faster** |
-| **Concurrent Writer Integrity** | Prone to cursor contention | StampedLock / Zero torn reads | **100% Data Integrity** |
-| **Zlib Allocations** | 1 `Inflater` per chunk | Zero allocations (ThreadLocal pool) | **~100% Allocation Reduction** |
-| **Cache Eviction Behavior** | Wipes all 256 files on overflow | Trims idle files past 30s lease | **Zero Cache Thrashing** |
-| **Chunk Send Priority** | Static radial circles | Velocity-projected cone | **Eliminates Elytra Voids** |
+| :--- | :--- | :--- | :--- |
+| **Region read throughput** | ~91,650 reads/sec | **~268,784 reads/sec** | **+193% (2.93x faster)** |
+| **High-concurrency same-file reads** | Serialized behind RAF lock | Parallel (`pread64`) | **Up to 5.9x faster** |
+| **Batched header flushes (model check)** | ~80 syscalls | **3 flushes** | Read-after-write verified |
+| **Concurrent writer integrity** | Cursor contention risk | `StampedLock`, 0 torn reads | **100% data integrity** |
+| **Zlib inflater/deflater churn** | 1 allocation per chunk | Pooled `ThreadLocal` + `REUSABLE_BAOS` | **Near-zero allocation** |
+| **Cache eviction behavior** | Wipes all 256 files at once | Idle-only LRU trim past lease | **Zero cache thrashing** |
+| **Fast-travel chunk ordering** | Static radial circles | Velocity-projected forward cone | **Eliminates void holes** |
 
-*Benchmark environment: Linux x86_64, 8 concurrent worker threads, 32,000 randomized chunk reads across real `.mca` sector layouts.*
+*RegionTorture environment: Linux x86_64, 8 concurrent worker threads, 32,000 randomized chunk reads across real `.mca` sector layouts. ChunkFlow's exact-copy pooled compression, zero-padded `SECTOR_WRITE_BUF`, fast-path-only `PAYLOAD_SCRATCH`, and lease close/acquire liveness are also continuously verified inside the shared `model_check.py` suite (75 / 75 pass).*
 
----
+## Installation and Compatibility
 
-## 📦 Installation
+ChunkFlow requires Minecraft `1.12.2`, Cleanroom `0.6.x+` (recommended) or Forge `14.23.5.2847+`, and MixinBooter `10.2+` (Java 8 through 25 supported). Drop `chunkflow-1.0.1.jar` into `mods/`. It is fully server-side compatible (clients do not need it to join), though installing it on clients helps singleplayer and integrated servers.
 
-### Requirements
-- **Minecraft**: `1.12.2`
-- **Mod Loader**: [Cleanroom](https://github.com/CleanroomMC/Cleanroom) `0.6.x+` (recommended) or [Minecraft Forge](https://files.minecraftforge.net/) `14.23.5.2847+`
-- **Core Dependency**: [MixinBooter](https://www.curseforge.com/minecraft/mc-mods/mixinbooter) `10.2` or newer
-- **Java**: Java 8 up to modern Java 21+ runtimes supported.
+ChunkFlow is fully compatible with **WorldFlow**, **OTG-Flow**, **Chunk-Pregenerator**, **SpongeForge**, **VintageFix**, **Alfheim**, **Actinium**, **Celeritas**, **OptiFine**, and standard modded dimensions (**Overworld**, **Nether**, **The End**, **The Aether**, **The Underneath**, and **Lost Cities**).
 
-### Client & Server Setup
-1. Ensure **MixinBooter 10.2+** is installed in your `mods/` directory.
-2. Drop `chunkflow-1.0.1.jar` into your `mods/` directory.
-3. Launch the game or dedicated server.
+## In-Game Commands
 
-> [!NOTE]
-> ChunkFlow is fully server-side functional! Clients do not need ChunkFlow to join a server running it. However, installing ChunkFlow on the client is strongly recommended for singleplayer worlds and local integrated servers.
+Requires OP / permission level 2 (aliases: `/chunkpipe`, `/cpipeline`).
 
----
+| Command | Purpose |
+| :--- | :--- |
+| `/chunkflow stats` | Live worker pool size, active threads, off-thread chunk loads, open region files, and zlib reuse stats |
+| `/chunkflow threads <0\|n>` | Change worker thread count at runtime (`0` = automatic) |
+| `/chunkflow toggle` | Enable or disable async chunk I/O parallelism live |
+| `/chunkflow region stats \| toggle \| clear` | Inspect, toggle, or reset lock-free region I/O metrics |
+| `/chunkflow directional stats \| toggle \| clear` | Inspect, toggle, or reset velocity-projected chunk ordering |
+| `/chunkflow reload` | Hot-reload `config/chunkflow.cfg` |
 
-## 🛠️ Commands
+## Configuration (`config/chunkflow.cfg`)
 
-All commands require permission level 2 (OP) or cheats enabled:
+| Section | Key | Default | Description |
+| :--- | :--- | :---: | :--- |
+| **Async Chunk I/O** | `Enable` | `true` | Master toggle for multi-core `ChunkIOExecutor` |
+| **Async Chunk I/O** | `I/O Threads` | `0` | Worker count (`0` = `cores - 1`, auto-capped at 4; max 64) |
+| **Async Chunk I/O** | `Max Threads` / `Min Threads` | `8` / `2` | Bounds for automatic and player-scaled worker counts |
+| **Async Chunk I/O** | `Scale With Players` | `false` | Dynamically scale workers between `Min` and `Max` |
+| **Async Chunk I/O** | `Async Save NBT` | `true` | Offload detached chunk save NBT serialization/compression to `ChunkFlow-SaveNBT` |
+| **Async Chunk I/O** | `Save NBT Threads` | `0` | Save pool size (`0` = auto: `min(16, cores/2)`) |
+| **Region File I/O** | `Enable` | `true` | Master toggle for lock-free positional region I/O |
+| **Region File I/O** | `Enable Zlib Pooling` | `true` | Reuse pooled `Inflater`/`Deflater` instances |
+| **Region File I/O** | `Enable Fast Decompression` | `true` | Use fast custom decompression in `RegionFile#getChunkDataInputStream` |
+| **Region File I/O** | `Max Cache Size` | `512` | Open region file cap before idle LRU trim (64 to 4,096; vanilla is 256) |
+| **Region File I/O** | `Compression Level` | `1` | Zlib save level (`0`=none, `1`=`BEST_SPEED`, `6`=default, `9`=`BEST_COMPRESSION`) |
+| **Directional Chunks** | `Enable Mod` | `true` | Enable velocity-projected chunk send ordering |
+| **Directional Chunks** | `Velocity Bias Weight` | `0.6` | Forward cone bias factor (`0.1` to `0.9`) |
+| **Directional Chunks** | `Min Velocity Threshold Sq` | `0.04` | Minimum speed squared (blocks/tick)^2 to activate directional bias |
+| **Directional Chunks** | `Debug Logging` | `false` | Console logging for directional and pool resizing diagnostics |
 
-| Command | Description |
-|---|---|
-| `/chunkflow stats` | Displays live worker pool size, active thread counts, off-thread chunks loaded, open region files, and zlib reuse counters. |
-| `/chunkflow threads <0\|n>` | Dynamically adjusts the worker thread count at runtime (`0` = automatic `cores - 1`). |
-| `/chunkflow toggle` | Toggles async chunk I/O parallelism on or off without restarting. |
-| `/chunkflow region stats` | Displays region read throughput, decompressed chunk counters, and zlib cache metrics. |
-| `/chunkflow region toggle` | Toggles the fast lock-free region I/O path. |
-| `/chunkflow region clear` | Resets cumulative region read statistics. |
-| `/chunkflow directional stats` | Shows directional chunk sending metrics, biased calls, and boosted chunk counts. |
-| `/chunkflow directional toggle`| Toggles velocity-projected directional chunk ordering. |
-| `/chunkflow directional clear` | Resets directional metrics. |
-| `/chunkflow reload` | Hot-reloads configuration settings from `config/chunkflow.cfg`. |
+## Building and Testing
 
-**Aliases**: `/chunkpipe`, `/cpipeline`
+Build with JDK 17, 21, or 25 (compiles to Java 8 bytecode):
 
----
-
-## ⚙️ Configuration
-
-File location: `config/chunkflow.cfg`
-
-### `Async Chunk I/O`
-```properties
-# Parallelisation of Forge's asynchronous chunk loading pool (ChunkIOExecutor).
-"Async Chunk I/O" {
-    # Master toggle for async chunk I/O parallelism.
-    B:Enable=true
-
-    # Number of chunk I/O worker threads.
-    # 0 = automatic (CPU cores - 1, capped at 4 for spindle drive stability).
-    I:"I/O Threads"=0
-
-    # Upper bound for the automatic thread count and for the I/O Threads setting.
-    I:"Max Threads"=8
-
-    # Minimum chunk I/O worker threads when scaling with player count is enabled.
-    I:"Min Threads"=2
-
-    # Dynamically scale worker thread count between Min Threads and Max Threads based on player count.
-    B:"Scale With Players"=false
-}
-```
-
-### `Region File I/O`
-```properties
-# High-throughput region file read path with pooled zlib.
-"Region File I/O" {
-    # Master toggle for the fast region read path.
-    B:Enable=true
-
-    # Reuses inflaters instead of allocating one per chunk.
-    B:"Enable Zlib Pooling"=true
-
-    # Uses the fast custom decompression path in RegionFile#getChunkDataInputStream.
-    B:"Enable Fast Decompression"=true
-
-    # Maximum number of region files to keep open in the cache before evicting idle files.
-    # Vanilla is 256 (which wipes all files). ChunkFlow cleanly trims only idle files.
-    I:"Max Cache Size"=512
-}
-```
-
-### `Directional Chunks`
-```properties
-# Velocity-projected chunk loading cone: bias chunk send order towards a moving player's heading.
-"Directional Chunks" {
-    # Master toggle to enable/disable directional chunk loading and network prioritization.
-    B:"Enable Mod"=true
-
-    # Velocity bias factor beta (0.1 to 0.9). Higher values strongly favor chunks ahead in flight.
-    D:"Velocity Bias Weight"=0.6
-
-    # Minimum velocity squared (in blocks/tick squared) required to activate directional bias.
-    D:"Min Velocity Threshold Sq"=0.04
-
-    # Enable debug console logging.
-    B:"Debug Logging"=false
-}
-```
-
----
-
-## 🧩 Compatibility
-
-| Mod / System | Compatibility Status | Notes |
-|---|:---:|---|
-| **CleanroomMC (0.6.x+)** | ✅ Full Native | Built specifically for Cleanroom and modern 1.12.2 runtimes. |
-| **Minecraft Forge (14.23.5.x)** | ✅ Fully Compatible | Seamlessly hooks `ChunkIOExecutor` and `RegionFile`. |
-| **MixinBooter (10.2+)** | ✅ Required | Required for injecting late-stage bytecode mixins. |
-| **Chunk-Pregenerator** | ✅ Fully Compatible | Automatically detects Chunk-Pregenerator and enables safe concurrent region file interop. |
-| **SpongeForge** | ✅ Compatible | Safe task draining guarantees compatibility with Sponge's world lifecycle. |
-| **FoamFix / VanillaFix** | ✅ Compatible | No overlapping bytecode transformations. |
-| **OptiFine** | ✅ Compatible | Client-side visual rendering is completely unaffected. |
-| **[WorldFlow](https://github.com/Brilliafy/WorldFlow)** | ✅ Paired Companion | ChunkFlow manages disk I/O & network streaming; WorldFlow handles multi-threaded worldgen. |
-| **[OTG-Flow](https://github.com/Brilliafy/OTG-Flow)** | ✅ Full Integration | High-performance concurrent OpenTerrainGenerator engine paired with WorldFlow & ChunkFlow. |
-
----
-
-## 🏗️ Building from Source
-
-### Prerequisites
-- JDK 17, 21, or 25 (to run the modern Gradle 9+ build daemon)
-- Target toolchain automatically compiles to Java 8 bytecode
-
-### Build Instructions
 ```bash
-# Clone the repository
 git clone https://github.com/Brilliafy/ChunkFlow.git
 cd ChunkFlow
-
-# Build the mod jar using Gradle
-./gradlew build
-
-# The output jar will be located at:
-# build/libs/chunkflow-1.0.1.jar
+./gradlew build --no-daemon
 ```
 
-### Running the Torture Test Suite
-ChunkFlow includes a standalone stress harness that validates lock-free concurrency without launching the full Minecraft client:
+Output jar: `build/libs/chunkflow-1.0.1.jar`. Run the standalone stress suite after `./gradlew compileJava`:
 
 ```bash
-# 1. Compile the main mod classes
-./gradlew compileJava
-
-# 2. Compile and run RegionTorture
 mkdir -p /tmp/cftest
 javac -cp build/classes/java/main -d /tmp/cftest tools/RegionTorture.java
 java -cp build/classes/java/main:/tmp/cftest com.cleanroommc.chunkflow.torture.RegionTorture
 ```
 
----
+## License
 
-## 🤝 Contributing
-
-Contributions, bug reports, and pull requests are welcome!
-- Please read our [**Contributing Guidelines**](CONTRIBUTING.md) before opening a pull request.
-- Ensure that any changes to I/O logic pass the [**RegionTorture**](tools/RegionTorture.java) stress test without warnings.
-- Report issues and suggest features on the [**GitHub Issue Tracker**](https://github.com/Brilliafy/ChunkFlow/issues).
-
----
-
-## 📜 License & Credits
-
-- **Author**: Brilliafy
-- **License**: [GNU General Public License v3.0 (GPL-3.0)](LICENSE)
-
-*Minecraft is a registered trademark of Mojang Synergies AB. ChunkFlow is an open-source optimization project not affiliated with Mojang or Microsoft.*
+Developed by Brilliafy under the [GNU General Public License v3.0 (GPL-3.0)](LICENSE). See [CONTRIBUTING.md](CONTRIBUTING.md) for guidelines and [CHANGELOG.md](CHANGELOG.md) for release history.
