@@ -101,11 +101,11 @@ ChunkFlow ships with [`tools/RegionTorture.java`](tools/RegionTorture.java), a s
 | **Cache eviction behavior** | Wipes all 256 files at once | Idle-only LRU trim past lease | **Zero cache thrashing** |
 | **Fast-travel chunk ordering** | Static radial circles | Velocity-projected forward cone | **Eliminates void holes** |
 
-*RegionTorture environment: Linux x86_64, 8 concurrent worker threads, 32,000 randomized chunk reads across real `.mca` sector layouts. ChunkFlow's exact-copy pooled compression, zero-padded `SECTOR_WRITE_BUF`, fast-path-only `PAYLOAD_SCRATCH`, and lease close/acquire liveness are also continuously verified inside the shared `model_check.py` suite (75 / 75 pass).*
+*RegionTorture environment: Linux x86_64, 8 concurrent worker threads, 32,000 randomized chunk reads across real `.mca` sector layouts. ChunkFlow's exact-copy pooled compression, zero-padded `SECTOR_WRITE_BUF`, fast-path-only `PAYLOAD_SCRATCH`, and lease close/acquire liveness are also continuously verified inside the shared `model_check.py` suite (79 / 79 pass).*
 
 ## Installation and Compatibility
 
-ChunkFlow requires Minecraft `1.12.2`, Cleanroom `0.6.x+` (recommended) or Forge `14.23.5.2847+`, and MixinBooter `10.2+` (Java 8 through 25 supported). Drop `chunkflow-1.0.1.jar` into `mods/`. It is fully server-side compatible (clients do not need it to join), though installing it on clients helps singleplayer and integrated servers.
+ChunkFlow requires Minecraft `1.12.2`, Cleanroom `0.6.x+` (recommended) or Forge `14.23.5.2864+`, MixinBooter `10.2+` (Java 8 through 25 supported), and **all three jars installed together** (`chunkflow-1.0.1.jar`, `worldflow-1.0.3.jar`, and `OTG-Flow-1.12.2-v9.7.1V.jar`). Removing stock `OpenTerrainGenerator-*.jar` is required.
 
 ChunkFlow is fully compatible with **WorldFlow**, **OTG-Flow**, **Chunk-Pregenerator**, **SpongeForge**, **VintageFix**, **Alfheim**, **Actinium**, **Celeritas**, **OptiFine**, and standard modded dimensions (**Overworld**, **Nether**, **The End**, **The Aether**, **The Underneath**, and **Lost Cities**).
 
