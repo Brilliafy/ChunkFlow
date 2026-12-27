@@ -2,6 +2,13 @@
 
 All notable changes to **ChunkFlow** are documented here. This project follows [Keep a Changelog](https://keepachangelog.com/en/1.0.0/) and [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [1.0.2] - Final Hiatus Release & Version Bump (2026-12-27)
+
+### Changed
+- Bumped version from `1.0.1` to `1.0.2` (`chunkflow-1.0.2.jar`) and updated companion jar references to `worldflow-1.0.4.jar` and `OTG-Flow-1.12.2-v9.7.2V.jar` to avoid conflicts with prior releases.
+- Enforced mutual hard dependencies with `OTG-Flow` and `WorldFlow` (`required-after:openterraingenerator` + `preInit` `MissingModsException` check for `worldflow` and `OTGFlow.isFlowEdition()`).
+- Restored full pretty `curseforge.md` layout and updated `README.md` (`79 / 79` `model_check.py`, Forge `14.23.5.2864+`, indefinite hiatus status, exclusive `RLCraft Dregora v1.2.0-beta-3.1` target, backup/experimental disclaimer).
+
 ## [1.0.1] - Performance & Async Save Update (2026-12-26)
 
 ### Added

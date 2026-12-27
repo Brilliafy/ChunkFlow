@@ -50,7 +50,7 @@ public class ChunkFlow {
 
     public static final String MOD_ID = "chunkflow";
     public static final String MOD_NAME = "ChunkFlow";
-    public static final String VERSION = "1.0.1";
+    public static final String VERSION = "1.0.2";
 
     public static final Logger LOGGER = LogManager.getLogger(MOD_NAME);
 
@@ -79,7 +79,7 @@ public class ChunkFlow {
             flowOk = false;
         }
         if (!flowOk) {
-            String msg = "[ChunkFlow] FATAL: OTG-Flow (Flow Edition) is REQUIRED. Stock OpenTerrainGenerator 9.7 is NOT supported. Remove stock OTG and install OTG-Flow-1.12.2-v9.7.1V.jar (or newer).";
+            String msg = "[ChunkFlow] FATAL: OTG-Flow (Flow Edition) is REQUIRED. Stock OpenTerrainGenerator 9.7 is NOT supported. Remove stock OTG and install OTG-Flow-1.12.2-v9.7.2V.jar (or newer).";
             LOGGER.fatal(msg);
             throw new IllegalStateException(msg);
         }
