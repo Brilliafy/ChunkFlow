@@ -20,6 +20,13 @@ public final class RegionFileCacheHelper {
     /** Approximate FIFO order for O(1) amortized cache trimming (no full map scan). */
     private static final java.util.concurrent.ConcurrentLinkedQueue<File> CACHE_ORDER =
             new java.util.concurrent.ConcurrentLinkedQueue<>();
+    private static final java.util.Set<File> CACHE_ORDER_SET = ConcurrentHashMap.newKeySet();
+
+    private static void enqueueCacheOrder(File file) {
+        if (file != null && CACHE_ORDER_SET.add(file)) {
+            CACHE_ORDER.add(file);
+        }
+    }
 
     private RegionFileCacheHelper() {
     }
@@ -105,7 +112,7 @@ public final class RegionFileCacheHelper {
                         }
                     }
                     if (replaced) {
-                        CACHE_ORDER.add(file);
+                        enqueueCacheOrder(file);
                         mine.complete(created);
                         return created;
                     }
@@ -332,9 +339,12 @@ public final class RegionFileCacheHelper {
                     break;
                 }
                 seeded = true;
-                CACHE_ORDER.addAll(map.keySet());
+                for (File k : map.keySet()) {
+                    enqueueCacheOrder(k);
+                }
                 continue;
             }
+            CACHE_ORDER_SET.remove(file);
             RegionFile rf = map.get(file);
             if (rf == null) {
                 continue;
@@ -355,8 +365,8 @@ public final class RegionFileCacheHelper {
                 closeQuietly(rf);
                 targetRemove--;
             } else {
-                // Preserve FIFO/CLOCK-like second chance for busy files.
-                CACHE_ORDER.add(file);
+                // Preserve FIFO/CLOCK-like second chance for busy files without duplicating entries.
+                enqueueCacheOrder(file);
             }
         }
     }

@@ -261,9 +261,12 @@ public abstract class RegionFileMixin implements IRegionFile {
     @Unique
     private FileChannel chunkflow$channel() {
         FileChannel channel = this.chunkflow$channel;
-        if (channel == null && this.dataFile != null) {
-            channel = this.dataFile.getChannel();
-            this.chunkflow$channel = channel;
+        if (channel == null) {
+            RandomAccessFile raf = this.dataFile;
+            if (raf != null) {
+                channel = raf.getChannel();
+                this.chunkflow$channel = channel;
+            }
         }
         return channel;
     }

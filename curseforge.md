@@ -73,7 +73,7 @@ That happens because Minecraft 1.12.2 still relies on single-threaded I/O pools,
 
 Measured with the standalone `RegionTorture` stress harness (Linux x86_64, 8 concurrent worker threads, 32,000 randomized reads across real `.mca` files) and verified by the shared `model_check.py` suite (**79 / 79 pass**):
 
-| Benchmark Metric | Vanilla / Standard Forge | ChunkFlow 1.0.2 | Improvement |
+| Benchmark Metric | Vanilla / Standard Forge | ChunkFlow 1.0.3 | Improvement |
 | :--- | :--- | :--- | :--- |
 | **Region Read Throughput** | ~91,650 reads/sec | **~268,784 reads/sec** | **+193% (2.93x faster)** |
 | **High-Concurrency Same-File Reads** | Serialized behind RAF lock | **Fully parallel (`pread64`)** | **Up to 5.9x faster** |
@@ -93,16 +93,16 @@ Measured with the standalone `RegionTorture` stress harness (Linux x86_64, 8 con
 - **Mod Loader:** [Cleanroom](https://github.com/CleanroomMC/Cleanroom) `0.6.x+` (recommended) or [Minecraft Forge](https://files.minecraftforge.net/) `14.23.5.2864+`
 - **Core Dependency:** [**MixinBooter**](https://www.curseforge.com/minecraft/mc-mods/mixinbooter) `10.2+` (`11.8+` recommended on plain Forge)
 - **Required Companion Mods (all three required):**
-  - `chunkflow-1.0.2.jar`
-  - `worldflow-1.0.4.jar` ([WorldFlow](https://www.curseforge.com/minecraft/mc-mods/worldflow))
-  - `OTG-Flow-1.12.2-v9.7.2V.jar` ([OTG-Flow](https://www.curseforge.com/minecraft/mc-mods/openterraingenerator-flow-edition))
+  - `chunkflow-1.0.3.jar`
+  - `worldflow-1.0.5.jar` ([WorldFlow](https://www.curseforge.com/minecraft/mc-mods/worldflow))
+  - `OTG-Flow-1.12.2-v9.7.3V.jar` ([OTG-Flow](https://www.curseforge.com/minecraft/mc-mods/openterraingenerator-flow-edition))
 - **Java:** Java 8 through Java 25 supported
 
 ### Installation
 1. Back up your worlds first.
 2. Make sure **MixinBooter** (`10.2+`) is installed in your `mods/` folder.
 3. Remove any stock `OpenTerrainGenerator-*.jar` if present (incompatible with the Flow stack).
-4. Place **all three JARs** (`chunkflow-1.0.2.jar`, `worldflow-1.0.4.jar`, and `OTG-Flow-1.12.2-v9.7.2V.jar`) into your `mods/` folder.
+4. Place **all three JARs** (`chunkflow-1.0.3.jar`, `worldflow-1.0.5.jar`, and `OTG-Flow-1.12.2-v9.7.3V.jar`) into your `mods/` folder.
 5. Launch the game!
 
 ---

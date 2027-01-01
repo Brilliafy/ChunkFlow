@@ -2,6 +2,15 @@
 
 All notable changes to **ChunkFlow** are documented here. This project follows [Keep a Changelog](https://keepachangelog.com/en/1.0.0/) and [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [1.0.3] - High-Core-Count TOCTOU & Cache Queue Deduplication (2027-01-01)
+
+### Fixed
+- `RegionFileMixin.chunkflow$channel()`: snapshot `this.dataFile` into a local before calling `getChannel()` to prevent a TOCTOU `NullPointerException` when `chunkflow$maybeClosePhysical` closes and nulls `this.dataFile` concurrently.
+- `RegionFileCacheHelper`: deduplicated `CACHE_ORDER` with `CACHE_ORDER_SET` (`ConcurrentHashMap.newKeySet()`) via `enqueueCacheOrder` so busy region files under high thread counts (e.g. 16 threads) no longer bloat the FIFO trim queue unboundedly.
+
+### Changed
+- Bumped version from `1.0.2` to `1.0.3` (`chunkflow-1.0.3.jar`) and updated companion jar references to `worldflow-1.0.5.jar` and `OTG-Flow-1.12.2-v9.7.3V.jar`.
+
 ## [1.0.2] - Final Hiatus Release & Version Bump (2026-12-27)
 
 ### Changed

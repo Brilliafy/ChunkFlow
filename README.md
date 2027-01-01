@@ -36,7 +36,7 @@
 
 [![Minecraft](https://img.shields.io/badge/Minecraft-1.12.2-blue.svg?style=flat-square&logo=minecraft)](https://minecraft.net/)
 [![Platform](https://img.shields.io/badge/Platform-Cleanroom%20%7C%20Forge-orange.svg?style=flat-square)](https://github.com/CleanroomMC)
-[![Version](https://img.shields.io/badge/Release-v1.0.2-brightgreen.svg?style=flat-square)](https://github.com/Brilliafy/ChunkFlow/releases)
+[![Version](https://img.shields.io/badge/Release-v1.0.3-brightgreen.svg?style=flat-square)](https://github.com/Brilliafy/ChunkFlow/releases)
 [![License](https://img.shields.io/badge/License-GPL--3.0-blue.svg?style=flat-square)](LICENSE)
 [![MixinBooter](https://img.shields.io/badge/Requires-MixinBooter%2010.2+-purple.svg?style=flat-square)](https://www.curseforge.com/minecraft/mc-mods/mixinbooter)
 [![Speedup](https://img.shields.io/badge/I%2FO%20Speedup-Up%20to%205.9x-gold.svg?style=flat-square)](#benchmarks-and-torture-testing)
@@ -91,7 +91,7 @@ flowchart TD
 
 ChunkFlow ships with [`tools/RegionTorture.java`](tools/RegionTorture.java), a standalone harness that stress-tests concurrent positional reads, writer stamps, truncation checks, reader leases, zlib pooling, and `DirectionalScore` math without launching Minecraft.
 
-| Metric | Vanilla / Standard Forge | ChunkFlow 1.0.2 | Improvement |
+| Metric | Vanilla / Standard Forge | ChunkFlow 1.0.3 | Improvement |
 | :--- | :--- | :--- | :--- |
 | **Region read throughput** | ~91,650 reads/sec | **~268,784 reads/sec** | **+193% (2.93x faster)** |
 | **High-concurrency same-file reads** | Serialized behind RAF lock | Parallel (`pread64`) | **Up to 5.9x faster** |
@@ -105,7 +105,7 @@ ChunkFlow ships with [`tools/RegionTorture.java`](tools/RegionTorture.java), a s
 
 ## Installation and Compatibility
 
-ChunkFlow requires Minecraft `1.12.2`, Cleanroom `0.6.x+` (recommended) or Forge `14.23.5.2864+`, MixinBooter `10.2+` (Java 8 through 25 supported), and **all three jars installed together** (`chunkflow-1.0.2.jar`, `worldflow-1.0.4.jar`, and `OTG-Flow-1.12.2-v9.7.2V.jar`). Removing stock `OpenTerrainGenerator-*.jar` is required.
+ChunkFlow requires Minecraft `1.12.2`, Cleanroom `0.6.x+` (recommended) or Forge `14.23.5.2864+`, MixinBooter `10.2+` (Java 8 through 25 supported), and **all three jars installed together** (`chunkflow-1.0.3.jar`, `worldflow-1.0.5.jar`, and `OTG-Flow-1.12.2-v9.7.3V.jar`). Removing stock `OpenTerrainGenerator-*.jar` is required.
 
 ChunkFlow is fully compatible with **WorldFlow**, **OTG-Flow**, **Chunk-Pregenerator**, **SpongeForge**, **VintageFix**, **Alfheim**, **Actinium**, **Celeritas**, **OptiFine**, and standard modded dimensions (**Overworld**, **Nether**, **The End**, **The Aether**, **The Underneath**, and **Lost Cities**).
 
@@ -152,7 +152,7 @@ cd ChunkFlow
 ./gradlew build --no-daemon
 ```
 
-Output jar: `build/libs/chunkflow-1.0.2.jar`. Run the standalone stress suite after `./gradlew compileJava`:
+Output jar: `build/libs/chunkflow-1.0.3.jar`. Run the standalone stress suite after `./gradlew compileJava`:
 
 ```bash
 mkdir -p /tmp/cftest
